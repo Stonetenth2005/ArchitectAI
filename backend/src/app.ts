@@ -5,6 +5,22 @@ import planRoutes from "./routes/plan.routes.js";
 const app = express();
 
 app.use(cors());
+
+// TEMP (debugging aid): logs every request on arrival and on completion, so the terminal shows
+// whether the phone reached the server and how long the response took.
+app.use((req, res, next) => {
+  const startedAt = Date.now();
+  console.log(`--> ${req.method} ${req.originalUrl} from ${req.ip}`);
+  res.on("finish", () => {
+    console.log(`<-- ${req.method} ${req.originalUrl} ${res.statusCode} in ${Date.now() - startedAt} ms`);
+  });
+  res.on("close", () => {
+    if (!res.writableFinished) {
+      console.log(`<-- ${req.method} ${req.originalUrl} client disconnected after ${Date.now() - startedAt} ms`);
+    }
+  });
+  next();
+});
 // Base64 audio uploads are far larger than Express's default 100 KB body limit.
 app.use(express.json({ limit: "5mb" }));
 
