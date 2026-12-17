@@ -1,0 +1,86 @@
+import { z } from "zod";
+import { audioBase64Schema, audioMimeTypeSchema } from "./plan.schema.js";
+
+export const RELATIONS = ["left_of", "right_of", "above", "below"] as const;
+export const COMPASS_DIRECTIONS = [
+  "north",
+  "south",
+  "east",
+  "west",
+  "north_east",
+  "north_west",
+  "south_east",
+  "south_west",
+] as const;
+export const HOUSE_EDGES = ["front", "back", "left", "right"] as const;
+export const SIZE_PREFERENCES = ["compact", "standard", "spacious"] as const;
+
+/** A room reference: a room ID such as "bedroom_1". */
+const roomRef = z.string().trim().min(1);
+
+/** Where a room should sit. Coordinates are never part of a constraint; the engine works them out. */
+export const spatialConstraintSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("relative"), subject: roomRef, relation: z.enum(RELATIONS), target: roomRef }),
+  z.object({ type: z.literal("adjacent"), subject: roomRef, target: roomRef }),
+  z.object({ type: z.literal("compass"), subject: roomRef, direction: z.enum(COMPASS_DIRECTIONS) }),
+  z.object({ type: z.literal("edge"), subject: roomRef, edge: z.enum(HOUSE_EDGES) }),
+  z.object({ type: z.literal("swap"), roomA: roomRef, roomB: roomRef }),
+]);
+
+/** What the LLM returns for one improvement instruction. Applied deterministically by the engine. */
+export const planImprovementPatchSchema = z.object({
+  transcript: z.string(),
+  changeSummary: z.string(),
+  addRooms: z
+    .array(
+      z.object({
+        type: z.string().trim().min(1),
+        count: z.number().int().min(1).optional(),
+        minAreaSqFt: z.number().positive().optional(),
+      }),
+    )
+    .default([]),
+  removeRoomIds: z.array(roomRef).default([]),
+  resizeRooms: z
+    .array(
+      z.object({
+        roomId: roomRef,
+        sizePreference: z.enum(SIZE_PREFERENCES).optional(),
+        targetAreaSqFt: z.number().positive().optional(),
+      }),
+    )
+    .default([]),
+  addConstraints: z.array(spatialConstraintSchema).default([]),
+  removeConstraintIndexes: z.array(z.number().int().min(0)).default([]),
+});
+
+/** Request body for POST /api/plans/generate. */
+export const generatePlanSchema = z.object({
+  sessionId: z.uuid("sessionId must be a valid UUID"),
+});
+
+/** Request body for POST /api/plans/improve. */
+export const improvePlanSchema = z
+  .object({
+    sessionId: z.uuid("sessionId must be a valid UUID"),
+    instructionText: z.string().trim().min(1, "instructionText must not be empty").optional(),
+    audioBase64: audioBase64Schema.optional(),
+    mimeType: audioMimeTypeSchema.optional(),
+  })
+  .refine((body) => body.instructionText !== undefined || body.audioBase64 !== undefined, {
+    message: "Provide instructionText or audioBase64",
+    path: ["instructionText"],
+  })
+  .refine((body) => body.audioBase64 === undefined || body.mimeType !== undefined, {
+    message: "mimeType is required when audioBase64 is provided",
+    path: ["mimeType"],
+  });
+
+export type SpatialConstraint = z.infer<typeof spatialConstraintSchema>;
+/** A constraint that persists between versions (a swap is applied once and not stored). */
+export type PersistentConstraint = Exclude<SpatialConstraint, { type: "swap" }>;
+export type CompassDirection = (typeof COMPASS_DIRECTIONS)[number];
+export type SizePreference = (typeof SIZE_PREFERENCES)[number];
+export type PlanImprovementPatch = z.infer<typeof planImprovementPatchSchema>;
+export type GeneratePlanInput = z.infer<typeof generatePlanSchema>;
+export type ImprovePlanInput = z.infer<typeof improvePlanSchema>;

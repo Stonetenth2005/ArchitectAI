@@ -19,16 +19,16 @@ export const FACING_DIRECTIONS = [
   "southwest",
 ] as const;
 
-const audioBase64Schema = z
+export const audioBase64Schema = z
   .string({ error: "audioBase64 is required" })
   .min(1, "audioBase64 is required")
   .regex(/^[A-Za-z0-9+/]+={0,2}$/, "audioBase64 must be a plain Base64 string (no data: prefix)");
 
-const audioMimeTypeSchema = z.enum(SUPPORTED_AUDIO_MIME_TYPES, {
+export const audioMimeTypeSchema = z.enum(SUPPORTED_AUDIO_MIME_TYPES, {
   error: `mimeType must be one of: ${SUPPORTED_AUDIO_MIME_TYPES.join(", ")}`,
 });
 
-/** The user's plot. Held by the client and sent with every request (the backend is stateless). */
+/** The user's plot. Sent with the first recording and stored with the session. */
 export const plotSchema = z.object({
   length: z.number({ error: "length must be a positive number" }).positive("length must be a positive number"),
   breadth: z.number({ error: "breadth must be a positive number" }).positive("breadth must be a positive number"),
@@ -63,15 +63,12 @@ export const extractedRequirementsSchema = z.object({
 
 /**
  * Request body for POST /api/plans/clarify.
- * The client sends back the requirements it currently holds plus the user's answer (typed and/or spoken).
+ * The conversation (plot, requirements so far, open questions) is loaded from Postgres by sessionId;
+ * the client only sends the user's answer, typed and/or spoken.
  */
 export const clarifyPlanSchema = z
   .object({
-    plot: plotSchema,
-    // The previous response's `data`. Its transcript/ambiguities are not needed: the open
-    // questions come from the top-level `ambiguities` field.
-    currentRequirements: extractedRequirementsSchema.partial({ transcript: true, ambiguities: true }),
-    ambiguities: z.array(z.string()),
+    sessionId: z.uuid("sessionId must be a valid UUID"),
     answerText: z.string().trim().min(1, "answerText must not be empty").optional(),
     audioBase64: audioBase64Schema.optional(),
     mimeType: audioMimeTypeSchema.optional(),
@@ -85,8 +82,13 @@ export const clarifyPlanSchema = z
     path: ["mimeType"],
   });
 
+export const sessionIdParamSchema = z.object({
+  sessionId: z.uuid("sessionId must be a valid UUID"),
+});
+
 export type Plot = z.infer<typeof plotSchema>;
 export type ExtractFromAudioInput = z.infer<typeof extractFromAudioSchema>;
 export type ClarifyPlanInput = z.infer<typeof clarifyPlanSchema>;
 export type ExtractedRoom = z.infer<typeof extractedRoomSchema>;
 export type ExtractedRequirements = z.infer<typeof extractedRequirementsSchema>;
+export type AudioMimeType = (typeof SUPPORTED_AUDIO_MIME_TYPES)[number];

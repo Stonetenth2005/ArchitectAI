@@ -1,0 +1,215 @@
+import type { PoolClient } from "pg";
+import { pool } from "../config/db.js";
+import {
+  applyImprovementPatch,
+  buildPlan,
+  initialPlanState,
+  type BuiltPlan,
+  type PlacedRoom,
+  type PlanPlot,
+  type PlanState,
+  type ValidationResult,
+} from "../engine/index.js";
+import type { ImprovePlanInput, PersistentConstraint } from "../schemas/improvement.schema.js";
+import { interpretImprovement, NoSpeechError, type InterpretImprovementInput } from "./gemini.service.js";
+import { findOwnedSession, inTransaction } from "./plan.service.js";
+
+/** The session exists, but it is not in a state where the request makes sense. */
+export class PlanStateError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "PlanStateError";
+    this.status = status;
+  }
+}
+
+export interface PlanVersionResult {
+  sessionId: string;
+  versionNumber: number;
+  plot: PlanPlot;
+  rooms: PlacedRoom[];
+  constraints: PersistentConstraint[];
+  validation: ValidationResult;
+}
+
+export interface ImprovePlanResult extends PlanVersionResult {
+  changeSummary: string;
+  /** False when the instruction changed nothing; no new version is stored in that case. */
+  changed: boolean;
+  /** True when an audio instruction contained no speech (always with changed: false). */
+  noSpeech: boolean;
+}
+
+interface VersionRow {
+  version_number: number;
+  requirements_snapshot: Omit<PlanState, "constraints">;
+  constraints_snapshot: PersistentConstraint[];
+  layout_json: { plot: PlanPlot; rooms: PlacedRoom[] };
+  validation_json: ValidationResult;
+}
+
+/** Stores a built plan as the session's next version and returns its number. */
+async function insertVersion(
+  client: PoolClient,
+  sessionId: string,
+  clientId: string,
+  instruction: string | null,
+  built: BuiltPlan,
+): Promise<number> {
+  // Lock the session row so two requests cannot both claim the same version number.
+  await client.query("SELECT id FROM plan_sessions WHERE id = $1 AND client_id = $2 FOR UPDATE", [
+    sessionId,
+    clientId,
+  ]);
+  const next = await client.query<{ next: number }>(
+    "SELECT COALESCE(MAX(version_number), 0) + 1 AS next FROM plan_versions WHERE session_id = $1",
+    [sessionId],
+  );
+  const versionNumber = next.rows[0]!.next;
+
+  const { constraints, ...requirementsSnapshot } = built.state;
+  await client.query(
+    `INSERT INTO plan_versions
+       (session_id, version_number, instruction, requirements_snapshot, constraints_snapshot, layout_json, validation_json)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      sessionId,
+      versionNumber,
+      instruction,
+      JSON.stringify(requirementsSnapshot),
+      JSON.stringify(constraints),
+      JSON.stringify({ plot: built.plot, rooms: built.rooms }),
+      JSON.stringify(built.validation),
+    ],
+  );
+  await client.query(
+    "UPDATE plan_sessions SET status = 'generated', updated_at = NOW() WHERE id = $1 AND client_id = $2",
+    [sessionId, clientId],
+  );
+  return versionNumber;
+}
+
+/**
+ * Builds a plan from the session's gathered requirements and stores it as the next version.
+ * Fully deterministic: no LLM call.
+ */
+export async function generatePlan(sessionId: string, clientId: string): Promise<PlanVersionResult> {
+  const session = await findOwnedSession(sessionId, clientId);
+
+  if (!session.plot) {
+    throw new PlanStateError(422, "This session has no plot dimensions, so a plan cannot be generated.");
+  }
+  if (session.requirements.rooms.length === 0) {
+    throw new PlanStateError(422, "This session has no rooms yet. Describe the home first.");
+  }
+
+  const initial = initialPlanState(session.requirements);
+  const built = buildPlan(session.plot, initial.state, initial.warnings);
+
+  const versionNumber = await inTransaction((client) => insertVersion(client, sessionId, clientId, null, built));
+
+  return {
+    sessionId,
+    versionNumber,
+    plot: built.plot,
+    rooms: built.rooms,
+    constraints: built.state.constraints,
+    validation: built.validation,
+  };
+}
+
+/**
+ * Changes the latest plan version according to a spoken/typed instruction.
+ * The LLM only translates the instruction into a patch; the patch is applied and the plan is
+ * re-solved and re-validated in plain TypeScript.
+ */
+export async function improvePlan(input: ImprovePlanInput, clientId: string): Promise<ImprovePlanResult> {
+  const session = await findOwnedSession(input.sessionId, clientId);
+  if (!session.plot) {
+    throw new PlanStateError(422, "This session has no plot dimensions, so its plan cannot be changed.");
+  }
+
+  const latest = await pool.query<VersionRow>(
+    `SELECT version_number, requirements_snapshot, constraints_snapshot, layout_json, validation_json
+     FROM plan_versions WHERE session_id = $1
+     ORDER BY version_number DESC LIMIT 1`,
+    [session.id],
+  );
+  const version = latest.rows[0];
+  if (!version) {
+    throw new PlanStateError(409, "No plan has been generated for this session yet. Call /api/plans/generate first.");
+  }
+
+  const currentState: PlanState = { ...version.requirements_snapshot, constraints: version.constraints_snapshot };
+
+  /** The current version, untouched: used whenever the instruction changes nothing. */
+  const unchanged = (changeSummary: string, noSpeech: boolean, notes: string[] = []): ImprovePlanResult => ({
+    sessionId: session.id,
+    versionNumber: version.version_number,
+    changeSummary,
+    changed: false,
+    noSpeech,
+    plot: version.layout_json.plot,
+    rooms: version.layout_json.rooms,
+    constraints: currentState.constraints,
+    validation: {
+      ...version.validation_json,
+      warnings: [...version.validation_json.warnings, ...notes],
+    },
+  });
+
+  const request: InterpretImprovementInput = {
+    plot: session.plot,
+    rooms: version.layout_json.rooms.map((room) => ({ id: room.id, label: room.label, areaSqFt: room.area })),
+    constraints: currentState.constraints,
+    instructionText: input.instructionText,
+    audioBase64: input.audioBase64,
+    mimeType: input.mimeType,
+  };
+
+  let patch;
+  try {
+    patch = await interpretImprovement(request);
+  } catch (err) {
+    // Silent or empty recording: not an error for the caller, just nothing to do. No version is stored.
+    if (err instanceof NoSpeechError) return unchanged(err.message, true);
+    throw err;
+  }
+
+  const applied = applyImprovementPatch(currentState, patch);
+
+  if (!applied.changed) {
+    // Nothing to rebuild; hand back the current version with the reasons.
+    return unchanged(patch.changeSummary, false, applied.notes);
+  }
+  if (applied.state.rooms.length === 0) {
+    throw new PlanStateError(422, "That change would remove every room from the plan.");
+  }
+
+  const built = buildPlan(session.plot, applied.state, applied.notes);
+  const instruction = patch.transcript.trim() || input.instructionText || "(voice instruction)";
+
+  const versionNumber = await inTransaction(async (client) => {
+    const number = await insertVersion(client, session.id, clientId, instruction, built);
+    await client.query(
+      `INSERT INTO plan_messages (session_id, role, content, requirements)
+       VALUES ($1, 'user', $2, NULL), ($1, 'assistant', $3, NULL)`,
+      [session.id, instruction, `${patch.changeSummary} (plan version ${number})`],
+    );
+    return number;
+  });
+
+  return {
+    sessionId: session.id,
+    versionNumber,
+    changeSummary: patch.changeSummary,
+    changed: true,
+    noSpeech: false,
+    plot: built.plot,
+    rooms: built.rooms,
+    constraints: built.state.constraints,
+    validation: built.validation,
+  };
+}

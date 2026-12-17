@@ -1,8 +1,18 @@
+import { z } from "zod";
 import { ai, GEMINI_MODEL } from "../config/gemini.js";
+import {
+  COMPASS_DIRECTIONS,
+  HOUSE_EDGES,
+  planImprovementPatchSchema,
+  RELATIONS,
+  SIZE_PREFERENCES,
+  type PersistentConstraint,
+  type PlanImprovementPatch,
+} from "../schemas/improvement.schema.js";
 import {
   extractedRequirementsSchema,
   FACING_DIRECTIONS,
-  type ClarifyPlanInput,
+  type AudioMimeType,
   type ExtractedRequirements,
   type ExtractFromAudioInput,
   type Plot,
@@ -10,6 +20,7 @@ import {
 
 export type GeminiExtractionErrorCode =
   | "GEMINI_REQUEST_FAILED"
+  | "GEMINI_TIMEOUT"
   | "GEMINI_EMPTY_RESPONSE"
   | "GEMINI_MALFORMED_JSON"
   | "GEMINI_SCHEMA_MISMATCH";
@@ -26,6 +37,32 @@ export class GeminiExtractionError extends Error {
     this.details = options?.details;
   }
 }
+
+/** The recording had nothing usable in it: too small to be speech, or the model heard no speech. */
+export class NoSpeechError extends Error {
+  constructor(message = "No clear speech detected in the audio. Please try recording again.") {
+    super(message);
+    this.name = "NoSpeechError";
+  }
+}
+
+/** Anything smaller cannot hold even a second of speech, so it is rejected without calling Gemini. */
+const MIN_AUDIO_BYTES = 2 * 1024;
+
+/** Size of the decoded audio, worked out from the Base64 length without decoding it. */
+function audioByteLength(audioBase64: string): number {
+  const padding = audioBase64.endsWith("==") ? 2 : audioBase64.endsWith("=") ? 1 : 0;
+  return Math.floor((audioBase64.length * 3) / 4) - padding;
+}
+
+const isTooSmallToBeSpeech = (audioBase64: string): boolean => audioByteLength(audioBase64) < MIN_AUDIO_BYTES;
+
+const NO_SPEECH_RULE = `NO-SPEECH RULE (check this FIRST, it overrides everything else)
+Listen to the audio before doing anything. If it contains only silence, background noise, static, music, or no discernible human speech about house / room planning, then DO NOT invent, guess or assume anything. The plot dimensions, room lists and examples in this prompt are NOT things the user said - never turn them into a transcript. In that case:
+- set "hasSpeech": false
+- set "transcript": ""
+- change nothing and add nothing (no rooms, no preferences, no questions, no edits).
+Set "hasSpeech": true only when you can actually hear a person speaking words that you can transcribe.`;
 
 const DOMAIN_RULES = `LANGUAGE
 - Users speak Indian English, Hindi, or Hinglish (mixed). Understand terms like "3BHK" (3 bedrooms + hall + kitchen), "pooja room"/"mandir", "attached bathroom"/"attached washroom", "verandah", "balcony", "hall" (living room), "store room", "utility"/"wash area", "car parking"/"porch", "duplex" (2 floors), "G+1" (ground + 1 = 2 floors), "vaastu".
@@ -61,6 +98,7 @@ PLOT
 OUTPUT
 Return a single JSON object, no markdown, with exactly this shape. Omit optional fields rather than using null.
 {
+  "hasSpeech": boolean,
   "transcript": string,
   "rooms": [{ "type": string, "count": integer >= 1, "minAreaSqFt"?: number, "attachedTo"?: string, "preferences"?: string[] }],
   "floors": integer >= 1,
@@ -71,18 +109,25 @@ Return a single JSON object, no markdown, with exactly this shape. Omit optional
 
 const EXTRACT_SYSTEM_INSTRUCTION = `You are the requirement-extraction engine for ArchitectAI, an app that designs house floor plans for Indian homeowners.
 
-You receive an audio recording of a user describing the home they want, and usually their plot dimensions. Do three things:
+You receive an audio recording of a user describing the home they want, and usually their plot dimensions.
+
+${NO_SPEECH_RULE}
+
+If there is speech, do three things:
 1. Transcribe exactly what the user said into "transcript".
 2. Extract their requirements into structured JSON.
 3. List the clarifying questions that still need answers in "ambiguities".
-
-If the audio is silent, unintelligible, or not about a house, return an empty transcript (or what was heard), empty "rooms", and one question asking the user to describe the home they want.
 
 ${DOMAIN_RULES}`;
 
 const CLARIFY_SYSTEM_INSTRUCTION = `You are the requirement-clarification engine for ArchitectAI, an app that designs house floor plans for Indian homeowners.
 
-You receive: the plot dimensions, the CURRENT REQUIREMENTS already gathered (JSON), the OPEN QUESTIONS the user was asked, and the user's ANSWER (typed text, an audio recording, or both). Do this:
+You receive: the plot dimensions, the CURRENT REQUIREMENTS already gathered (JSON), the OPEN QUESTIONS the user was asked, and the user's ANSWER (typed text, an audio recording, or both).
+
+${NO_SPEECH_RULE}
+When the answer is audio with no speech, return the CURRENT REQUIREMENTS unchanged with "hasSpeech": false. A typed answer always counts as speech ("hasSpeech": true).
+
+Otherwise do this:
 1. Put the user's answer for this turn into "transcript": the typed text verbatim, or an exact transcription of the audio (both, typed text first, if both are given).
 2. MERGE the answer into the current requirements:
    - Keep every existing room, preference, floor count and facing direction unchanged unless the answer changes it.
@@ -124,11 +169,20 @@ function stripNulls(value: unknown): unknown {
   return value;
 }
 
+// TEMP (debugging aid): kept below the mobile app's 60 s timeout so the app sees this error, not its own.
+const GEMINI_TIMEOUT_MS = 45_000;
+
 type PromptPart = { text: string } | { inlineData: { mimeType: string; data: string } };
 
-/** Calls Gemini in JSON mode and returns output that has passed extractedRequirementsSchema. */
-async function generateRequirements(systemInstruction: string, parts: PromptPart[]): Promise<ExtractedRequirements> {
+/** Calls Gemini in JSON mode and returns output that has passed the given Zod schema. */
+async function generateJson<S extends z.ZodType>(
+  systemInstruction: string,
+  parts: PromptPart[],
+  schema: S,
+): Promise<z.output<S>> {
   let text: string | undefined;
+  const timeoutSignal = AbortSignal.timeout(GEMINI_TIMEOUT_MS);
+  const startedAt = Date.now();
   try {
     const response = await ai.models.generateContent({
       model: GEMINI_MODEL,
@@ -137,10 +191,19 @@ async function generateRequirements(systemInstruction: string, parts: PromptPart
         systemInstruction,
         responseMimeType: "application/json",
         temperature: 0,
+        abortSignal: timeoutSignal,
       },
     });
     text = response.text;
+    console.log(`[gemini] ${GEMINI_MODEL} responded in ${Date.now() - startedAt} ms`);
   } catch (err) {
+    if (timeoutSignal.aborted) {
+      throw new GeminiExtractionError(
+        "GEMINI_TIMEOUT",
+        `Gemini did not respond within ${GEMINI_TIMEOUT_MS / 1000} s`,
+        { cause: err },
+      );
+    }
     throw new GeminiExtractionError("GEMINI_REQUEST_FAILED", "Request to Gemini failed", { cause: err });
   }
 
@@ -158,29 +221,62 @@ async function generateRequirements(systemInstruction: string, parts: PromptPart
     });
   }
 
-  const parsed = extractedRequirementsSchema.safeParse(stripNulls(json));
+  const parsed = schema.safeParse(stripNulls(json));
   if (!parsed.success) {
-    throw new GeminiExtractionError(
-      "GEMINI_SCHEMA_MISMATCH",
-      "Gemini output did not match the expected requirements schema",
-      { details: parsed.error.issues },
-    );
+    throw new GeminiExtractionError("GEMINI_SCHEMA_MISMATCH", "Gemini output did not match the expected schema", {
+      details: parsed.error.issues,
+    });
   }
 
   return parsed.data;
 }
 
-export async function extractRequirementsFromAudio(input: ExtractFromAudioInput): Promise<ExtractedRequirements> {
-  return generateRequirements(EXTRACT_SYSTEM_INSTRUCTION, [
-    { inlineData: { mimeType: input.mimeType, data: input.audioBase64 } },
-    {
-      text: `${describePlot(input.plot)}\n\nTranscribe this recording, extract the house requirements, and list the clarifying questions as JSON.`,
-    },
-  ]);
+/** What Gemini returns for requirements: the public shape plus its own "did I hear anyone?" flag. */
+const requirementsOutputSchema = extractedRequirementsSchema.extend({ hasSpeech: z.boolean().default(true) });
+
+async function generateRequirements(
+  systemInstruction: string,
+  parts: PromptPart[],
+): Promise<{ requirements: ExtractedRequirements; hasSpeech: boolean }> {
+  const { hasSpeech, ...requirements } = await generateJson(systemInstruction, parts, requirementsOutputSchema);
+  return { requirements, hasSpeech };
 }
 
-/** Merges the user's answer (text and/or audio) into the requirements the client is holding. */
-export async function clarifyRequirements(input: ClarifyPlanInput): Promise<ExtractedRequirements> {
+/** @throws NoSpeechError when the recording is too small to be speech or the model hears none. */
+export async function extractRequirementsFromAudio(input: ExtractFromAudioInput): Promise<ExtractedRequirements> {
+  if (isTooSmallToBeSpeech(input.audioBase64)) throw new NoSpeechError();
+
+  const { requirements, hasSpeech } = await generateRequirements(EXTRACT_SYSTEM_INSTRUCTION, [
+    { inlineData: { mimeType: input.mimeType, data: input.audioBase64 } },
+    {
+      text: `${describePlot(input.plot)}\n\nFirst decide whether the recording contains human speech. If it does, transcribe it, extract the house requirements, and list the clarifying questions as JSON. If it does not, return "hasSpeech": false with an empty transcript and no rooms.`,
+    },
+  ]);
+
+  // Whatever else the model returned, no speech means nothing may be kept.
+  if (!hasSpeech || !requirements.transcript.trim()) throw new NoSpeechError();
+  return requirements;
+}
+
+export interface ClarifyRequirementsInput {
+  plot?: Plot;
+  currentRequirements: ExtractedRequirements;
+  /** The open questions from the previous turn. */
+  ambiguities: string[];
+  answerText?: string;
+  audioBase64?: string;
+  mimeType?: AudioMimeType;
+}
+
+/**
+ * Merges the user's answer (text and/or audio) into the requirements gathered so far.
+ * @throws NoSpeechError when the only answer is audio with no speech in it.
+ */
+export async function clarifyRequirements(input: ClarifyRequirementsInput): Promise<ExtractedRequirements> {
+  // A recording too small to be speech is dropped; that is only an error if it was the whole answer.
+  const audioBase64 = input.audioBase64 && !isTooSmallToBeSpeech(input.audioBase64) ? input.audioBase64 : undefined;
+  if (!audioBase64 && !input.answerText) throw new NoSpeechError();
+
   // Only the requirement fields go in; the previous transcript and stale ambiguities would just be noise.
   const { transcript: _transcript, ambiguities: _stale, ...current } = input.currentRequirements;
 
@@ -189,17 +285,118 @@ export async function clarifyRequirements(input: ClarifyPlanInput): Promise<Extr
     `CURRENT REQUIREMENTS:\n${JSON.stringify(current, null, 2)}`,
     `OPEN QUESTIONS:\n${input.ambiguities.length ? input.ambiguities.map((q, i) => `${i + 1}. ${q}`).join("\n") : "(none)"}`,
     input.answerText ? `ANSWER (typed):\n${input.answerText}` : null,
-    input.audioBase64 ? "ANSWER (audio): see the attached recording." : null,
+    audioBase64 ? "ANSWER (audio): see the attached recording." : null,
     "Merge the answer into the current requirements and return the updated JSON with only the remaining critical questions.",
   ]
     .filter((line) => line !== null)
     .join("\n\n");
 
   const parts: PromptPart[] = [];
-  if (input.audioBase64 && input.mimeType) {
-    parts.push({ inlineData: { mimeType: input.mimeType, data: input.audioBase64 } });
+  if (audioBase64 && input.mimeType) {
+    parts.push({ inlineData: { mimeType: input.mimeType, data: audioBase64 } });
   }
   parts.push({ text: context });
 
-  return generateRequirements(CLARIFY_SYSTEM_INSTRUCTION, parts);
+  const { requirements, hasSpeech } = await generateRequirements(CLARIFY_SYSTEM_INSTRUCTION, parts);
+  if (!input.answerText && (!hasSpeech || !requirements.transcript.trim())) throw new NoSpeechError();
+  return requirements;
+}
+
+const quoted = (values: readonly string[]): string => values.map((v) => `"${v}"`).join(" | ");
+
+const IMPROVE_SYSTEM_INSTRUCTION = `You are the plan-editing interpreter for ArchitectAI, an app that designs house floor plans for Indian homeowners.
+
+A floor plan already exists. You receive its ROOMS (with exact ids), its current RULES (numbered), and the user's INSTRUCTION (typed text, an audio recording, or both) asking for a change. Translate the instruction into a JSON patch. A separate deterministic engine applies the patch and computes all positions and sizes.
+
+${NO_SPEECH_RULE}
+When the instruction is audio with no speech, return "hasSpeech": false, an empty "transcript", and every list empty. A typed instruction always counts as speech ("hasSpeech": true).
+
+ABSOLUTE RULES
+- NEVER output coordinates, x/y positions, widths, heights or any geometry. Only say WHAT should change.
+- Refer to existing rooms ONLY by the exact ids listed under ROOMS (e.g. "pooja_room_1"). Users say "bedroom 1", "pooja room", "the kitchen", "master bedroom"; map these to the matching id. If the user does not give a number and several rooms of that type exist, pick the lowest-numbered one.
+- Include only what the user asked for. Leave every other list empty.
+- Users speak Indian English, Hindi, or Hinglish. "bada karo"/"bigger" = larger; "chhota karo"/"smaller" = smaller; "hata do"/"remove" = remove; "ke bagal mein"/"ke paas" = next to; "left mein"/"baayein" = left; "right mein"/"daayein" = right; "aage"/"saamne" = front; "peeche" = back.
+
+PLAN ORIENTATION
+The plan is viewed from above with the FRONT of the house (road / entrance side) at the bottom.
+- "left_of" / "right_of": as seen on that plan.
+- "above": further toward the BACK of the house. "below": nearer the FRONT.
+- "behind X" = above X. "in front of X" = below X.
+
+FIELDS
+- "transcript": the user's instruction for this turn: typed text verbatim, or an exact transcription of the audio in the language spoken (Latin script for Hindi).
+- "changeSummary": one short English sentence saying what will change (e.g. "Moved the pooja room to the left of bedroom 1 and made the kitchen larger."). If nothing can be applied, say so and why.
+- "addRooms": new rooms to add. "type" is a lowercase English singular noun ("bedroom", "bathroom", "study", "store room", "balcony"...). "count" only if more than one. "minAreaSqFt" only if the user states a size.
+- "removeRoomIds": ids of rooms to delete.
+- "resizeRooms": for each room to resize, "roomId" plus EITHER "targetAreaSqFt" (only when the user states an explicit size; convert to sq ft) OR "sizePreference": "spacious" for bigger/larger, "compact" for smaller, "standard" to reset.
+- "addConstraints": positioning rules, each one of:
+  - { "type": "relative", "subject": id, "relation": ${quoted(RELATIONS)}, "target": id }  -> "move X to the left of Y", "put X behind Y"
+  - { "type": "adjacent", "subject": id, "target": id }  -> "X next to / beside / attached to Y"
+  - { "type": "compass", "subject": id, "direction": ${quoted(COMPASS_DIRECTIONS)} }  -> "X in the north-east", "kitchen in the south-east corner"
+  - { "type": "edge", "subject": id, "edge": ${quoted(HOUSE_EDGES)} }  -> "X at the front / back / left side / right side of the house"
+  - { "type": "swap", "roomA": id, "roomB": id }  -> "swap X and Y", "exchange X with Y"
+  The "subject" is always the room being moved. To position a room you are adding in the same patch, refer to it by its type (e.g. "study").
+- "removeConstraintIndexes": numbers of existing RULES to delete: when the user cancels a rule ("pooja room can be anywhere now"), or when a new rule for the same room contradicts an old one.
+
+If the instruction is unintelligible or not about changing the plan, return empty lists and explain in "changeSummary".
+
+OUTPUT
+Return a single JSON object, no markdown, with exactly this shape. Omit optional fields rather than using null.
+{
+  "hasSpeech": boolean,
+  "transcript": string,
+  "changeSummary": string,
+  "addRooms": [{ "type": string, "count"?: integer >= 1, "minAreaSqFt"?: number }],
+  "removeRoomIds": string[],
+  "resizeRooms": [{ "roomId": string, "sizePreference"?: ${quoted(SIZE_PREFERENCES)}, "targetAreaSqFt"?: number }],
+  "addConstraints": [ ...constraint objects as above ],
+  "removeConstraintIndexes": integer[]
+}`;
+
+export interface InterpretImprovementInput {
+  plot: Plot;
+  /** The rooms of the latest plan version, with the exact IDs the patch must use. */
+  rooms: { id: string; label: string; areaSqFt: number }[];
+  /** The latest version's rules, in index order. */
+  constraints: PersistentConstraint[];
+  instructionText?: string;
+  audioBase64?: string;
+  mimeType?: AudioMimeType;
+}
+
+/** What Gemini returns for an improvement: the patch plus its own "did I hear anyone?" flag. */
+const improvementOutputSchema = planImprovementPatchSchema.extend({ hasSpeech: z.boolean().default(true) });
+
+/**
+ * Turns a spoken/typed change request into a validated patch. It never produces geometry.
+ * @throws NoSpeechError when the only instruction is audio with no speech in it.
+ */
+export async function interpretImprovement(input: InterpretImprovementInput): Promise<PlanImprovementPatch> {
+  // A recording too small to be speech is dropped; that is only an error if it was the whole instruction.
+  const audioBase64 = input.audioBase64 && !isTooSmallToBeSpeech(input.audioBase64) ? input.audioBase64 : undefined;
+  if (!audioBase64 && !input.instructionText) throw new NoSpeechError("No clear instruction detected in the audio.");
+
+  const context = [
+    describePlot(input.plot),
+    `ROOMS:\n${input.rooms.map((r) => `- ${r.id} ("${r.label}", ${Math.round(r.areaSqFt)} sq ft)`).join("\n")}`,
+    `RULES:\n${input.constraints.length ? input.constraints.map((c, i) => `${i}. ${JSON.stringify(c)}`).join("\n") : "(none)"}`,
+    input.instructionText ? `INSTRUCTION (typed):\n${input.instructionText}` : null,
+    audioBase64 ? "INSTRUCTION (audio): see the attached recording." : null,
+    "Return the JSON patch for this instruction.",
+  ]
+    .filter((line) => line !== null)
+    .join("\n\n");
+
+  const parts: PromptPart[] = [];
+  if (audioBase64 && input.mimeType) {
+    parts.push({ inlineData: { mimeType: input.mimeType, data: audioBase64 } });
+  }
+  parts.push({ text: context });
+
+  const { hasSpeech, ...patch } = await generateJson(IMPROVE_SYSTEM_INSTRUCTION, parts, improvementOutputSchema);
+  if (!input.instructionText && (!hasSpeech || !patch.transcript.trim())) {
+    // Whatever edits the model proposed, with no speech none of them may be applied.
+    throw new NoSpeechError("No clear instruction detected in the audio.");
+  }
+  return patch;
 }
