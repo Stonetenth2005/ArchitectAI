@@ -106,7 +106,7 @@ export async function generatePlan(sessionId: string, clientId: string): Promise
   }
 
   const initial = initialPlanState(session.requirements);
-  const built = buildPlan(session.plot, initial.state, initial.warnings);
+  const built = buildPlan(session.plot, initial.state, { warnings: initial.warnings });
 
   const versionNumber = await inTransaction((client) => insertVersion(client, sessionId, clientId, null, built));
 
@@ -188,7 +188,12 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     throw new PlanStateError(422, "That change would remove every room from the plan.");
   }
 
-  const built = buildPlan(session.plot, applied.state, applied.notes);
+  // The current drawing goes in as the anchor, so only what the instruction requires moves.
+  const built = buildPlan(session.plot, applied.state, {
+    warnings: applied.notes,
+    previousRooms: version.layout_json.rooms,
+    swaps: applied.swaps,
+  });
   const instruction = patch.transcript.trim() || input.instructionText || "(voice instruction)";
 
   const versionNumber = await inTransaction(async (client) => {

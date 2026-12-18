@@ -2,29 +2,74 @@ import type { Plot } from "../schemas/plan.schema.js";
 import { DEFAULT_FACING } from "./constraints.js";
 import { plotToFeet, sizeRooms } from "./sizing.js";
 import { solveLayout } from "./solver.js";
+import { applySwaps } from "./swap.js";
 import type { PlacedRoom, PlanPlot, PlanState, ValidationResult } from "./types.js";
 import { validateLayout } from "./validator.js";
 
 export interface BuiltPlan {
   plot: PlanPlot;
   rooms: PlacedRoom[];
-  /** The input state with `rooms` re-ordered to the packing order the solver chose. */
+  /**
+   * The state the plan was built from: `rooms` re-ordered to the packing order the solver chose,
+   * and without any rule a swap made impossible.
+   */
   state: PlanState;
   validation: ValidationResult;
 }
 
+export interface BuildOptions {
+  /** Warnings collected before the build (requirement expansion, patch application). */
+  warnings?: readonly string[];
+  /**
+   * The layout the user is currently looking at. Pass it when changing an existing plan: the
+   * solver then keeps rooms where they were unless a rule requires them to move.
+   */
+  previousRooms?: readonly PlacedRoom[];
+  /** Pairs of rooms to exchange places (needs `previousRooms`). */
+  swaps?: readonly (readonly [string, string])[];
+  /**
+   * Stretch rooms to use the whole plot instead of leaving gaps beside and behind rows
+   * (default true). If doing so would cost a rule or make the plan invalid, the plan is built
+   * without it.
+   */
+  maximizePlotArea?: boolean;
+}
+
 /**
- * The whole deterministic pipeline: sizing -> layout + solver -> validator.
- * No LLM is involved here; the same plot and state always produce the same plan.
+ * The whole deterministic pipeline: sizing -> (swaps) -> layout + solver -> validator.
+ * No LLM is involved here; the same inputs always produce the same plan.
  */
-export function buildPlan(plot: Plot, state: PlanState, extraWarnings: readonly string[] = []): BuiltPlan {
+export function buildPlan(plot: Plot, initialState: PlanState, options: BuildOptions = {}): BuiltPlan {
   const plotFt = plotToFeet(plot);
-  const warnings: string[] = [...extraWarnings];
+  const warnings: string[] = [...(options.warnings ?? [])];
+  const maximizePlotArea = options.maximizePlotArea ?? true;
+  let state = initialState;
 
   const sized = sizeRooms(state.rooms, plotFt);
   warnings.push(...sized.warnings);
 
   const facing = state.facingDirection ?? DEFAULT_FACING;
+
+  // Swaps are carried out on the previous drawing before solving, so the solver starts from the
+  // swapped picture instead of having to be persuaded to produce it.
+  let previousRooms = options.previousRooms;
+  let swapPartners: ReadonlyMap<string, string> | undefined;
+  if (previousRooms && previousRooms.length > 0 && options.swaps && options.swaps.length > 0) {
+    const swapped = applySwaps({
+      plot: plotFt,
+      state,
+      sizedRooms: sized.rooms,
+      previousRooms,
+      swaps: options.swaps,
+      facing,
+      maximizePlotArea,
+    });
+    previousRooms = swapped.seed;
+    swapPartners = swapped.partners;
+    state = swapped.state;
+    warnings.push(...swapped.notes);
+  }
+
   if (!state.facingDirection && state.constraints.some((c) => c.type === "compass")) {
     warnings.push(`The facing direction is unknown, so compass positions assume the house faces ${DEFAULT_FACING}.`);
   }
@@ -32,20 +77,36 @@ export function buildPlan(plot: Plot, state: PlanState, extraWarnings: readonly 
     warnings.push(`Only single-floor layouts are supported so far; all rooms were placed on one floor (${state.floors} requested).`);
   }
 
-  const solved = solveLayout(plotFt, sized.rooms, state.constraints, facing);
+  const solve = (fill: boolean) => {
+    const solved = solveLayout(plotFt, sized.rooms, state.constraints, facing, {
+      previousRooms,
+      swapPartners,
+      maximizePlotArea: fill,
+    });
+    const validation = validateLayout({ plot: plotFt, rooms: solved.rooms, constraints: state.constraints, facing, warnings: [] });
+    return { solved, validation };
+  };
+
+  let { solved, validation } = solve(maximizePlotArea);
+  if (maximizePlotArea && (!validation.isValid || validation.unsatisfiedConstraints.length > 0)) {
+    // Filling the plot must never cost a rule or validity: fall back to the unstretched plan if it does better.
+    const plain = solve(false);
+    const plainIsBetter =
+      (plain.validation.isValid && !validation.isValid) ||
+      (plain.validation.isValid === validation.isValid &&
+        plain.validation.unsatisfiedConstraints.length < validation.unsatisfiedConstraints.length);
+    if (plainIsBetter) {
+      ({ solved, validation } = plain);
+      warnings.push("Rooms were not stretched to fill the plot, because that would have broken one of your placement rules.");
+    }
+  }
+
   if (!solved.fits) {
     warnings.push("The requested rooms do not fit on this plot on one floor, even at reduced sizes. Remove or shrink some rooms.");
   } else if (solved.scale < 1) {
     warnings.push(`Rooms were shrunk a further ${Math.round((1 - solved.scale) * 100)}% per side to fit the plot.`);
   }
-
-  const validation = validateLayout({
-    plot: plotFt,
-    rooms: solved.rooms,
-    constraints: state.constraints,
-    facing,
-    warnings,
-  });
+  validation = { ...validation, warnings: [...warnings, ...validation.warnings] };
 
   const byId = new Map(state.rooms.map((room) => [room.id, room]));
   return {

@@ -70,6 +70,8 @@ export interface PatchResult {
   notes: string[];
   /** False when the patch changed nothing. */
   changed: boolean;
+  /** Pairs of room IDs the user asked to exchange places, in the order given. */
+  swaps: [string, string][];
 }
 
 /**
@@ -80,6 +82,7 @@ export interface PatchResult {
  */
 export function applyImprovementPatch(current: PlanState, patch: PlanImprovementPatch): PatchResult {
   const notes: string[] = [];
+  const swaps: [string, string][] = [];
   let changed = false;
   let rooms: RoomSpec[] = current.rooms.map((room) => ({ ...room }));
   let constraints: PersistentConstraint[] = [...current.constraints];
@@ -154,7 +157,8 @@ export function applyImprovementPatch(current: PlanState, patch: PlanImprovement
     changed = true;
   }
 
-  // 5. Add constraints. A swap is a one-off reordering; everything else is kept as a rule.
+  // 5. Add constraints. A swap is a one-off exchange of places (carried out by the engine against
+  //    the current drawing); everything else is kept as a rule.
   for (const raw of patch.addConstraints) {
     const resolved = resolveConstraint(raw, rooms);
     if (typeof resolved === "string") {
@@ -165,9 +169,31 @@ export function applyImprovementPatch(current: PlanState, patch: PlanImprovement
     if (resolved.type === "swap") {
       const i = rooms.findIndex((room) => room.id === resolved.roomA);
       const j = rooms.findIndex((room) => room.id === resolved.roomB);
-      [rooms[i], rooms[j]] = [rooms[j]!, rooms[i]!];
+      // Exchange their places in the packing order, and let each be reshaped to fit the other's slot.
+      const roomA = rooms[i]!;
+      const roomB = rooms[j]!;
+      rooms[i] = { ...roomB, flexible: true };
+      rooms[j] = { ...roomA, flexible: true };
+      swaps.push([resolved.roomA, resolved.roomB]);
       changed = true;
       continue;
+    }
+
+    // Moving an attached room next to a different room is the newer instruction, so it wins over
+    // the attachment. Keeping both would force the rooms around them to be rearranged.
+    if (resolved.type === "relative" || resolved.type === "adjacent") {
+      const subject = rooms.find((room) => room.id === resolved.subject);
+      const parentId = subject?.attachedTo;
+      if (subject && parentId && parentId !== resolved.target) {
+        const parent = rooms.find((room) => room.id === parentId);
+        constraints = constraints.filter(
+          (c) => !(c.type === "adjacent" && c.subject === subject.id && c.target === parentId),
+        );
+        delete subject.attachedTo;
+        notes.push(
+          `${subject.label} is no longer attached to ${parent?.label ?? parentId}, because it was moved next to another room.`,
+        );
+      }
     }
 
     const replaced = constraints.filter((existing) => conflicts(existing, resolved));
@@ -180,7 +206,7 @@ export function applyImprovementPatch(current: PlanState, patch: PlanImprovement
     }
   }
 
-  return { state: { ...current, rooms, constraints }, notes, changed };
+  return { state: { ...current, rooms, constraints }, notes, changed, swaps };
 }
 
 /** Swaps room references for real IDs. Returns a note (string) when the constraint can't be used. */

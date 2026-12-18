@@ -17,6 +17,8 @@ interface SizingEntry {
   aspect: number;
   /** Shortest acceptable side, ft. */
   minDimension: number;
+  /** Small utility rooms only: the plot-fill pass never grows the room past this area (sq ft). */
+  maxFillArea?: number;
   /** Area the room is never scaled below, sq ft. */
   minArea: number;
   zone: Zone;
@@ -29,16 +31,16 @@ const SIZING_TABLE: Record<string, SizingEntry> = {
   bedroom: { area: 132, aspect: 1.1, minDimension: 9, minArea: 90, zone: "private" },
   kitchen: { area: 90, aspect: 1.25, minDimension: 7, minArea: 56, zone: "service" },
   dining: { area: 110, aspect: 1.2, minDimension: 8, minArea: 72, zone: "public" },
-  bathroom: { area: 40, aspect: 1.6, minDimension: 4, minArea: 28, zone: "service" },
-  pooja_room: { area: 25, aspect: 1, minDimension: 4, minArea: 16, zone: "public" },
-  balcony: { area: 40, aspect: 2.5, minDimension: 3.5, minArea: 24, zone: "public" },
-  utility: { area: 30, aspect: 1.2, minDimension: 4, minArea: 20, zone: "service" },
-  store: { area: 36, aspect: 1, minDimension: 5, minArea: 25, zone: "service" },
+  bathroom: { area: 40, aspect: 1.6, minDimension: 4, minArea: 28, maxFillArea: 85, zone: "service" },
+  pooja_room: { area: 25, aspect: 1, minDimension: 4, minArea: 16, maxFillArea: 65, zone: "public" },
+  balcony: { area: 40, aspect: 2.5, minDimension: 3.5, minArea: 24, maxFillArea: 90, zone: "public" },
+  utility: { area: 30, aspect: 1.2, minDimension: 4, minArea: 20, maxFillArea: 60, zone: "service" },
+  store: { area: 36, aspect: 1, minDimension: 5, minArea: 25, maxFillArea: 70, zone: "service" },
   study: { area: 80, aspect: 1.1, minDimension: 7, minArea: 56, zone: "private" },
   verandah: { area: 60, aspect: 2.5, minDimension: 4, minArea: 36, zone: "public" },
-  corridor: { area: 40, aspect: 4, minDimension: 3, minArea: 24, zone: "service" },
+  corridor: { area: 40, aspect: 4, minDimension: 3, minArea: 24, maxFillArea: 80, zone: "service" },
   parking: { area: 135, aspect: 0.6, minDimension: 8, minArea: 120, zone: "public" },
-  staircase: { area: 60, aspect: 0.5, minDimension: 3.5, minArea: 45, zone: "service" },
+  staircase: { area: 60, aspect: 0.5, minDimension: 3.5, minArea: 45, maxFillArea: 90, zone: "service" },
 };
 
 const FALLBACK_ENTRY: SizingEntry = { area: 80, aspect: 1.2, minDimension: 6, minArea: 48, zone: "service" };
@@ -307,6 +309,8 @@ export function sizeRooms(specs: readonly RoomSpec[], plot: PlotFt): { rooms: Si
       height: round2(height),
       minWidth: round2(Math.min(width, Math.max(width * floorScale, entry.minDimension))),
       minHeight: round2(Math.min(height, Math.max(height * floorScale, entry.minDimension))),
+      minDimension: entry.minDimension,
+      ...(entry.maxFillArea !== undefined ? { maxFillArea: Math.max(entry.maxFillArea, round2(width * height)) } : {}),
     };
   });
 

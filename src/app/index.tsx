@@ -1,181 +1,290 @@
-import { useState, type ReactNode } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { API_BASE_URL } from '@/config/api';
-import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
+import { ClarifyCard } from '@/components/plan/ClarifyCard';
+import { usePlanPalette } from '@/components/plan/palette';
+import { PlanView } from '@/components/plan/PlanView';
+import { PlotSetupCard } from '@/components/plan/PlotSetupCard';
+import { SavedPlansSheet } from '@/components/plan/SavedPlansSheet';
+import { Busy, Message, RecordingStatus } from '@/components/plan/ui';
+import { BottomTabInset, MaxContentWidth } from '@/constants/theme';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
-import type { ExtractedRequirements } from '@/services/planApi';
+import {
+  ApiError,
+  clarifySession,
+  extractFromAudio,
+  generatePlan,
+  getSession,
+  improvePlan,
+  type AudioInput,
+  type ExtractedRequirements,
+  type PlanVersion,
+  type Plot,
+  type PlotUnit,
+  type SessionSummary,
+} from '@/services/api';
+import { clearActivePlan, loadActivePlan, loadPlan, savePlan } from '@/services/planCache';
 
-const ACCENT = '#208AEF';
-const DANGER = '#E5484D';
+/** setup: plot + first recording. review: what was understood + questions. plan: the drawing. */
+type Stage = 'setup' | 'review' | 'plan';
+/** Which button owns the recording in progress. */
+type MicTarget = 'describe' | 'reply' | 'improve';
 
-function formatDuration(ms: number) {
-  const totalSeconds = Math.floor(ms / 1000);
-  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, '0')}`;
-}
+const DEFAULT_LENGTH = '40';
+const DEFAULT_BREADTH = '30';
 
-export default function VoiceTestScreen() {
-  const { isRecording, isExtracting, durationMillis, startRecording, stopAndExtract, error } =
-    useVoiceRecorder();
-  const [data, setData] = useState<ExtractedRequirements | null>(null);
+export default function HomeScreen() {
+  const c = usePlanPalette();
+  const mic = useVoiceRecorder();
 
-  async function handlePress() {
-    if (!isRecording) {
-      await startRecording();
+  const [stage, setStage] = useState<Stage>('setup');
+  const [length, setLength] = useState(DEFAULT_LENGTH);
+  const [breadth, setBreadth] = useState(DEFAULT_BREADTH);
+  const [unit, setUnit] = useState<PlotUnit>('ft');
+
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionPlot, setSessionPlot] = useState<Plot | null>(null);
+  const [requirements, setRequirements] = useState<ExtractedRequirements | null>(null);
+  const [plan, setPlan] = useState<PlanVersion | null>(null);
+
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [micTarget, setMicTarget] = useState<MicTarget | null>(null);
+  const [savedOpen, setSavedOpen] = useState(false);
+
+  // Come back to the plan that was open when the app was last closed.
+  useEffect(() => {
+    let cancelled = false;
+    void loadActivePlan().then((saved) => {
+      if (cancelled || !saved) return;
+      setPlan(saved);
+      setSessionId(saved.sessionId);
+      setSessionPlot(saved.plot.input);
+      setStage((current) => (current === 'setup' ? 'plan' : current));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /** Runs one backend call with a busy label, turning failures into an inline message. */
+  const run = useCallback(async (label: string, work: () => Promise<void>) => {
+    setBusy(label);
+    setError(null);
+    setNotice(null);
+    try {
+      await work();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.');
+    } finally {
+      setBusy(null);
+    }
+  }, []);
+
+  /** Start recording for `target`, or stop and hand the audio to `onAudio`. */
+  const toggleMic = async (target: MicTarget, onAudio: (audio: AudioInput) => void) => {
+    if (mic.isRecording) {
+      if (micTarget !== target) return;
+      const audio = await mic.stopRecording();
+      setMicTarget(null);
+      if (audio) onAudio(audio);
       return;
     }
-    const result = await stopAndExtract();
-    if (result) setData(result);
-  }
+    setError(null);
+    setNotice(null);
+    if (await mic.startRecording()) setMicTarget(target);
+  };
+
+  const parsePlot = (): Plot | null => {
+    const l = Number(length.replace(',', '.'));
+    const b = Number(breadth.replace(',', '.'));
+    return Number.isFinite(l) && Number.isFinite(b) && l > 0 && b > 0 ? { length: l, breadth: b, unit } : null;
+  };
+
+  const describeHome = () => {
+    const plot = parsePlot();
+    if (!plot) {
+      setError('Enter the plot length and breadth as numbers greater than zero.');
+      return;
+    }
+    void toggleMic('describe', (audio) =>
+      run('Understanding your requirements…', async () => {
+        const turn = await extractFromAudio({ ...audio, plot });
+        setSessionId(turn.sessionId);
+        setSessionPlot(plot);
+        setRequirements(turn.requirements);
+        setStage('review');
+      })
+    );
+  };
+
+  const reply = (input: { answerText: string } | AudioInput) => {
+    if (!sessionId) return;
+    void run('Updating your requirements…', async () => {
+      const turn = await clarifySession({ sessionId, ...input });
+      setRequirements(turn.requirements);
+    });
+  };
+
+  const generate = () => {
+    if (!sessionId) return;
+    void run('Drawing your floor plan…', async () => {
+      const generated = await generatePlan({ sessionId });
+      setPlan(generated);
+      setStage('plan');
+      await savePlan(generated);
+    });
+  };
+
+  const improve = (input: { instructionText: string } | AudioInput) => {
+    if (!sessionId) return;
+    void run('Updating the plan…', async () => {
+      const result = await improvePlan({ sessionId, ...input });
+      if (!result.changed) {
+        setNotice(
+          result.noSpeech
+            ? 'No clear instruction detected in the audio. Please try again.'
+            : `Nothing was changed. ${result.changeSummary}`
+        );
+        return;
+      }
+      setPlan(result);
+      setNotice(result.changeSummary);
+      await savePlan(result);
+    });
+  };
+
+  const startNewPlan = () => {
+    void mic.cancelRecording();
+    void clearActivePlan();
+    setMicTarget(null);
+    setSessionId(null);
+    setSessionPlot(null);
+    setRequirements(null);
+    setPlan(null);
+    setError(null);
+    setNotice(null);
+    setStage('setup');
+  };
+
+  const openSaved = (session: SessionSummary) => {
+    setSavedOpen(false);
+    void mic.cancelRecording();
+    setMicTarget(null);
+    void run('Opening plan…', async () => {
+      const cached = await loadPlan(session.sessionId);
+      if (cached) {
+        setSessionId(cached.sessionId);
+        setSessionPlot(cached.plot.input);
+        setPlan(cached);
+        setStage('plan');
+        await savePlan(cached); // marks it as the active plan
+        return;
+      }
+
+      // No drawing on this device: reopen at the requirements, from where it can be generated.
+      const detail = await getSession(session.sessionId);
+      setSessionId(detail.sessionId);
+      setSessionPlot(detail.plot);
+      setRequirements({ ...detail.requirements, ambiguities: detail.ambiguities });
+      setPlan(null);
+      setStage('review');
+      if (detail.status === 'generated') {
+        setNotice(
+          'The drawing for this plan is not stored on this device. Generate it again to see it; changes made after the first drawing will not be included.'
+        );
+      }
+    });
+  };
+
+  const shownError = mic.error ?? error;
+  const isBusy = busy !== null;
 
   return (
-    <ThemedView style={styles.container}>
+    <View style={[styles.screen, { backgroundColor: c.background }]}>
       <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
-        <ScrollView contentContainerStyle={styles.content}>
-          <View style={styles.header}>
-            <ThemedText type="subtitle" style={styles.title}>
-              ArchitectAI — Voice Test
-            </ThemedText>
-            <ThemedText type="code" themeColor="textSecondary">
-              {API_BASE_URL}
-            </ThemedText>
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            disabled={isExtracting}
-            onPress={handlePress}
-            style={({ pressed }) => [
-              styles.button,
-              { backgroundColor: isRecording ? DANGER : ACCENT },
-              (pressed || isExtracting) && styles.buttonDimmed,
-            ]}>
-            <ThemedText style={styles.buttonLabel}>
-              {isRecording ? 'Stop & Send to Gemini' : 'Start Recording'}
-            </ThemedText>
-          </Pressable>
-
-          {isRecording && (
-            <View style={styles.statusRow}>
-              <View style={styles.recordingDot} />
-              <ThemedText type="small">Recording… {formatDuration(durationMillis)}</ThemedText>
+        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <ScrollView
+            contentContainerStyle={styles.content}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}>
+            <View style={styles.header}>
+              <Text style={[styles.title, { color: c.text }]}>ArchitectAI</Text>
+              <Pressable
+                accessibilityRole="button"
+                disabled={isBusy || mic.isRecording}
+                onPress={() => setSavedOpen(true)}
+                hitSlop={10}
+                style={({ pressed }) => (pressed || isBusy || mic.isRecording) && styles.dimmed}>
+                <Text style={[styles.link, { color: c.text }]}>Saved plans</Text>
+              </Pressable>
             </View>
-          )}
 
-          {isExtracting && (
-            <View style={styles.statusRow}>
-              <ActivityIndicator />
-              <ThemedText type="small" themeColor="textSecondary">
-                Sending to Gemini and extracting requirements…
-              </ThemedText>
-            </View>
-          )}
+            {stage === 'setup' && (
+              <PlotSetupCard
+                length={length}
+                breadth={breadth}
+                unit={unit}
+                onChangeLength={setLength}
+                onChangeBreadth={setBreadth}
+                onChangeUnit={setUnit}
+                recording={mic.isRecording && micTarget === 'describe'}
+                busy={isBusy}
+                onToggleRecording={describeHome}
+              />
+            )}
 
-          {error && !isExtracting && (
-            <View style={styles.errorBox}>
-              <ThemedText type="smallBold" style={styles.errorText}>
-                Error
-              </ThemedText>
-              <ThemedText type="small" style={styles.errorText} selectable>
-                {error}
-              </ThemedText>
-            </View>
-          )}
+            {stage === 'review' && requirements && (
+              <ClarifyCard
+                plot={sessionPlot}
+                requirements={requirements}
+                recording={mic.isRecording && micTarget === 'reply'}
+                micBusy={mic.isRecording && micTarget !== 'reply'}
+                busy={isBusy}
+                onSendReply={(answerText) => reply({ answerText })}
+                onToggleVoiceReply={() => void toggleMic('reply', reply)}
+                onGenerate={generate}
+              />
+            )}
 
-          {data && (
-            <>
-              <ThemedView type="backgroundElement" style={styles.card}>
-                <ThemedText type="smallBold">Parsed Summary</ThemedText>
+            {stage === 'plan' && plan && (
+              <PlanView
+                plan={plan}
+                recording={mic.isRecording && micTarget === 'improve'}
+                busy={isBusy}
+                onImproveText={(instructionText) => improve({ instructionText })}
+                onToggleVoiceImprove={() => void toggleMic('improve', improve)}
+                onNewPlan={startNewPlan}
+              />
+            )}
 
-                <Field label="Transcript">
-                  <ThemedText type="small" selectable>
-                    {data.transcript || '(nothing heard)'}
-                  </ThemedText>
-                </Field>
+            {mic.isRecording && <RecordingStatus durationMillis={mic.durationMillis} />}
+            {busy && <Busy label={busy} />}
+            {shownError && !isBusy && <Message kind="error">{shownError}</Message>}
+            {notice && !isBusy && !shownError && <Message kind="notice">{notice}</Message>}
 
-                <Field label={`Rooms (${data.rooms.length})`}>
-                  {data.rooms.length === 0 && <Muted>None extracted</Muted>}
-                  {data.rooms.map((room, index) => (
-                    <View key={`${room.type}-${index}`} style={styles.room}>
-                      <ThemedText type="smallBold">
-                        {room.count} × {room.type}
-                      </ThemedText>
-                      {room.minAreaSqFt !== undefined && (
-                        <Muted>Min area: {room.minAreaSqFt} sq ft</Muted>
-                      )}
-                      {room.attachedTo && <Muted>Attached to: {room.attachedTo}</Muted>}
-                      {!!room.preferences?.length && (
-                        <Muted>Preferences: {room.preferences.join(', ')}</Muted>
-                      )}
-                    </View>
-                  ))}
-                </Field>
-
-                <View style={styles.twoColumns}>
-                  <Field label="Floors" style={styles.column}>
-                    <ThemedText type="small">{data.floors}</ThemedText>
-                  </Field>
-                  <Field label="Facing direction" style={styles.column}>
-                    <ThemedText type="small">{data.facingDirection ?? '—'}</ThemedText>
-                  </Field>
-                </View>
-
-                <Field label="General preferences">
-                  <BulletList items={data.generalPreferences} />
-                </Field>
-
-                <Field label="Ambiguities">
-                  <BulletList items={data.ambiguities} />
-                </Field>
-              </ThemedView>
-
-              <ThemedView type="backgroundElement" style={styles.card}>
-                <ThemedText type="smallBold">Raw Gemini JSON Response</ThemedText>
-                <ThemedText type="code" selectable>
-                  {JSON.stringify(data, null, 2)}
-                </ThemedText>
-              </ThemedView>
-            </>
-          )}
-        </ScrollView>
+            {stage === 'review' && (
+              <Pressable
+                accessibilityRole="button"
+                disabled={isBusy || mic.isRecording}
+                onPress={startNewPlan}
+                style={({ pressed }) => [styles.startOver, (pressed || isBusy || mic.isRecording) && styles.dimmed]}>
+                <Text style={[styles.link, { color: c.textSecondary }]}>Start over</Text>
+              </Pressable>
+            )}
+          </ScrollView>
+        </KeyboardAvoidingView>
       </SafeAreaView>
-    </ThemedView>
-  );
-}
 
-function Field({ label, children, style }: { label: string; children: ReactNode; style?: object }) {
-  return (
-    <View style={[styles.field, style]}>
-      <ThemedText type="code" themeColor="textSecondary" style={styles.fieldLabel}>
-        {label}
-      </ThemedText>
-      {children}
+      <SavedPlansSheet visible={savedOpen} onClose={() => setSavedOpen(false)} onOpen={openSaved} />
     </View>
   );
 }
 
-function Muted({ children }: { children: ReactNode }) {
-  return (
-    <ThemedText type="small" themeColor="textSecondary">
-      {children}
-    </ThemedText>
-  );
-}
-
-function BulletList({ items }: { items: string[] }) {
-  if (items.length === 0) return <Muted>None</Muted>;
-  return items.map((item, index) => (
-    <ThemedText key={`${item}-${index}`} type="small">
-      • {item}
-    </ThemedText>
-  ));
-}
-
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
     alignItems: 'center',
   },
@@ -184,73 +293,35 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: MaxContentWidth,
   },
+  flex: {
+    flex: 1,
+  },
   content: {
-    gap: Spacing.three,
-    paddingHorizontal: Spacing.four,
-    paddingTop: Spacing.four,
-    paddingBottom: BottomTabInset + Spacing.four,
+    gap: 14,
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: BottomTabInset + 32,
   },
   header: {
-    gap: Spacing.one,
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
   },
   title: {
-    fontSize: 26,
-    lineHeight: 32,
+    fontSize: 24,
+    fontWeight: '700',
+    letterSpacing: -0.5,
   },
-  button: {
-    alignItems: 'center',
-    paddingVertical: Spacing.four,
-    borderRadius: Spacing.three,
+  link: {
+    fontSize: 15,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
   },
-  buttonDimmed: {
-    opacity: 0.6,
+  startOver: {
+    alignSelf: 'center',
+    paddingVertical: 8,
   },
-  buttonLabel: {
-    color: '#ffffff',
-    fontSize: 18,
-    fontWeight: 700,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
-  },
-  recordingDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: DANGER,
-  },
-  errorBox: {
-    gap: Spacing.one,
-    padding: Spacing.three,
-    borderRadius: Spacing.three,
-    borderWidth: 1,
-    borderColor: DANGER,
-    backgroundColor: 'rgba(229, 72, 77, 0.12)',
-  },
-  errorText: {
-    color: DANGER,
-  },
-  card: {
-    gap: Spacing.three,
-    padding: Spacing.three,
-    borderRadius: Spacing.three,
-  },
-  field: {
-    gap: Spacing.one,
-  },
-  fieldLabel: {
-    textTransform: 'uppercase',
-  },
-  room: {
-    paddingLeft: Spacing.two,
-  },
-  twoColumns: {
-    flexDirection: 'row',
-    gap: Spacing.three,
-  },
-  column: {
-    flex: 1,
+  dimmed: {
+    opacity: 0.5,
   },
 });

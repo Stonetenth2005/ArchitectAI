@@ -32,6 +32,12 @@ export interface RoomSpec {
   sizePreference?: SizePreference;
   /** ID of the room this one is attached to (e.g. a bathroom attached to master_bedroom_1). */
   attachedTo?: string;
+  /**
+   * The room may be reshaped (same area, narrower and deeper) to fit the row it sits in. Set on
+   * rooms that were swapped into a slot of a different size, and kept so later versions pack the
+   * row the same way.
+   */
+  flexible?: boolean;
 }
 
 /** A RoomSpec with the dimensions the sizing step wants it to have. */
@@ -41,6 +47,10 @@ export interface SizedRoom extends RoomSpec {
   /** The layout may shrink the room to squeeze it in, but never below these (its safe minimum). */
   minWidth: number;
   minHeight: number;
+  /** Shortest side this kind of room can usefully have, whatever its shape. */
+  minDimension: number;
+  /** Largest area the plot-fill pass may stretch this room to. Absent for main rooms (no cap). */
+  maxFillArea?: number;
 }
 
 export interface PlacedRoom {
