@@ -50,7 +50,7 @@ export interface DoorOptions {
   attachedTo?: Readonly<Record<string, string>>;
   /** Extra doors the user asked for. */
   addDoors?: readonly DoorRequest[];
-  /** Doors the user asked to remove. A removal that would seal a room off is not carried out. */
+  /** Doors the user asked to remove. Never put back automatically, even when that leaves a room with no way in. */
   removeDoors?: readonly DoorPair[];
 }
 

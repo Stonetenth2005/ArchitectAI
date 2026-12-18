@@ -10,6 +10,7 @@ The LLM never draws. It only turns speech into structured intent; a deterministi
 | Backend | Node 22, Express 5, TypeScript, Zod 4, PostgreSQL (`pg`) |
 | AI | Google Gemini via `@google/genai` (default `gemini-3.5-flash-lite`), JSON mode, temperature 0 |
 | Hosting | Backend on Render: `https://architectai-tlda.onrender.com` (the app uses this URL by default) |
+| Android build | EAS Build, `preview` profile produces an installable APK (package `com.architectai.app`) |
 
 ## Contents
 
@@ -135,7 +136,7 @@ sequenceDiagram
   U->>A: "Move the pooja room left of bedroom 1"
   A->>B: POST /improve (text or audio)
   B->>D: load session + latest version
-  B->>G: room ids, current rules, instruction
+  B->>G: room ids, current rules, current doors, instruction
   G-->>B: patch (JSON, no geometry)
   B->>E: applyImprovementPatch(state, patch)
   alt plot change requested
@@ -155,6 +156,20 @@ sequenceDiagram
 ```
 
 A refused change never creates a version. The plan the user is looking at stays on screen while a change is processed.
+
+What a change request can do (fields of the patch, `backend/src/schemas/improvement.schema.ts`):
+
+| Request | Patch field | Example |
+|---|---|---|
+| Add rooms | `addRooms` | "add a study" |
+| Remove rooms | `removeRoomIds` | "remove the store room" |
+| Resize a room | `resizeRooms` (preset, exact area, exact width or depth, a delta in feet, fill to the plot edge) | "make the kitchen 2 ft wider" |
+| Place a room | `addConstraints`: `relative`, `adjacent`, `compass`, `edge` | "kitchen in the south-east corner" |
+| Swap two rooms | `addConstraints`: `swap` | "swap bedroom 1 and the kitchen" |
+| Drop an earlier rule | `removeConstraintIndexes` | "the pooja room can go anywhere" |
+| Add a door | `addDoors` (optional width, 2 to 6 ft) | "add a door between the kitchen and the dining room" |
+| Remove a door | `removeDoors` | "remove the kitchen door", "darwaza hata do" |
+| Change the plot | `plotChangeRequested` | always refused; the plot is locked after the first plan |
 
 ## 3. Layout engine
 
@@ -194,6 +209,30 @@ flowchart TD
 | `swap.ts` | Carries out "swap A and B" directly on the previous drawing |
 | `doors.ts` | Door placement from final room positions. Every room is reachable from the entrance unless the user removed its only possible door; a removed door is never put back automatically |
 | `validator.ts` | Independent re-check of the finished layout |
+
+### Doors
+
+Doors are derived from the final room positions on every build, in this order:
+
+1. Attached rooms (for example an attached bathroom) open into the room they belong to.
+2. Rooms open onto the circulation space next to them (living, dining, passage), circulation spaces open into each other, and the kitchen opens onto an adjoining utility or balcony.
+3. Doors the user asked for are added. Two rooms need at least 2.5 ft of shared wall to take a door.
+4. Any room still without a door, or not reachable from the entrance, gets one on its longest usable wall, avoiding a route through a bathroom, pooja room or store where possible.
+5. One main entrance, up to 3.5 ft wide, is placed on the front wall of the entrance room.
+
+Doors the user removed are stored with the plan. Steps 1, 2 and 4 never use a wall whose door was removed, so the removal holds through every later change.
+
+Removing a door:
+
+| Case | Result |
+|---|---|
+| The room has another door | The door is removed |
+| It was the room's only door and another wall can hold one | The door is removed, a door is placed on the other wall, and the reply says which room it is now entered from |
+| It was the room's only door and no other wall can hold one | The door is removed and the room has no way in. The reply says so and names the door to ask for to undo it |
+| The main entrance | Refused |
+| "Remove the kitchen door" when the kitchen has several | The model sees the door list and removes the first one listed, naming it in the reply |
+
+A removed door comes back only when the user asks for a door between the same two rooms.
 
 Solver penalty weights (`solver.ts`): out of bounds or overlap 1,000,000; swap undone 5,000; unmet rule 1,000 each; shrink 2,000 x fraction (500 when improving); movement 600; zone order 5; displacement 0.01.
 
@@ -317,7 +356,7 @@ Measurements from the sweep and guardrail cases:
 | Generation time | p95 under 25 ms, worst case under 100 ms on a laptop |
 | Rooms that kept their row after a single move | 6 of 8 |
 
-Not covered by automated evals: Gemini output quality (transcription, extraction, instruction-to-patch). Those steps are constrained at runtime instead: JSON mode at temperature 0, a Zod schema on every response, the no-speech rule, the room-size question filter and the plot lock.
+Not covered by automated evals: Gemini output quality (transcription, extraction, instruction-to-patch). In particular, picking the right door from a spoken request ("remove the kitchen door") has not been tested against the model; only the engine side of door removal is. Those steps are constrained at runtime instead: JSON mode at temperature 0, a Zod schema on every response, the no-speech rule, the room-size question filter and the plot lock.
 
 ## 8. Security
 
@@ -383,6 +422,17 @@ npx expo start
 
 The app points at the deployed API. To use a local backend, change `API_BASE_URL` in `src/config/api.ts`. Microphone recording needs a real device or a simulator with audio input.
 
+### Android APK
+
+`eas.json` has two profiles: `preview` (internal distribution, APK) and `production`. `.easignore` keeps `backend/` and local secrets out of the upload.
+
+```bash
+npx eas-cli@latest login
+npx eas-cli@latest build -p android --profile preview
+```
+
+The build runs on Expo's servers and ends with a download link for the APK. The first run asks to create an EAS project and an Android keystore. Pre-flight on 2026-12-18: `npx expo-doctor` 20/20, typecheck and lint clean. The APK itself has not been built or installed on a device from this repo state.
+
 ### Deployment
 
 The backend runs as a Render web service. Settings it needs (root directory `backend`):
@@ -425,6 +475,8 @@ src/                         Expo app
   services/client.ts         anonymous client ID
   services/planCache.ts      on-device plan cache
   config/api.ts              backend URL
+app.json                     Expo config (name, icons, Android package)
+eas.json, .easignore         EAS Build profiles and upload ignore list
 backend/
   src/app.ts                 Express app, error handler
   src/routes, controllers    HTTP layer
@@ -442,4 +494,5 @@ backend/
 - Rooms are axis-aligned rectangles packed in rows. No corridors are generated, no L-shaped rooms, no wall thickness, no windows.
 - A single move can displace bystander rooms when a row overflows (2 of 8 in the eval case).
 - The backend stores every version but only returns the one it just built; reopening a saved plan relies on the device cache.
+- Removing a room's only door can leave it with no way in when no other wall is long enough for one. The plan is still stored, with a warning.
 - Vaastu and other free-text preferences are recorded but not enforced by the solver.
