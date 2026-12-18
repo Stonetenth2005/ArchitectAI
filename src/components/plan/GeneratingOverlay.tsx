@@ -16,25 +16,10 @@ import { Backdrop } from '@/components/plan/Art';
 import { usePlanPalette } from '@/components/plan/palette';
 import { Aurora } from '@/components/plan/ui';
 
-/** Which long-running request the loading screen is covering. */
-export type LoadingKind = 'generate' | 'improve';
-
-/**
- * Wording per request. `steps` are shown one after another on a timer; the last one stays until
- * the response arrives.
- */
-const COPY: Record<LoadingKind, { lead: string; title: string; steps: string[] }> = {
-  generate: {
-    lead: 'Drawing your',
-    title: 'floor plan',
-    steps: ['Sizing the rooms', 'Arranging the layout', 'Placing doors', 'Checking it fits your plot', 'Finishing the drawing'],
-  },
-  improve: {
-    lead: 'Updating your',
-    title: 'floor plan',
-    steps: ['Understanding your change', 'Rearranging the rooms', 'Placing doors', 'Checking it fits your plot', 'Finishing the drawing'],
-  },
-};
+/** `STEPS` are shown one after another on a timer; the last one stays until the response arrives. */
+const LEAD = 'Drawing your';
+const TITLE = 'floor plan';
+const STEPS = ['Sizing the rooms', 'Arranging the layout', 'Placing doors', 'Checking it fits your plot', 'Finishing the drawing'];
 const STEP_MILLIS = 1500;
 const LOGO_SIZE = 96;
 const RING_MILLIS = 2400;
@@ -80,27 +65,25 @@ function IndeterminateBar() {
 }
 
 type Props = {
-  kind: LoadingKind;
   /** The result is on screen underneath: fade away, then call `onFinished`. */
   finishing: boolean;
   onFinished: () => void;
 };
 
 /**
- * Full-screen loading screen for a request that draws or redraws the plan. It is fully opaque
- * from the first frame it is mounted (its visibility never waits on an animation), and fades out
- * over the finished result once `finishing` is set.
+ * Full-screen loading screen for the first drawing of a plan (later changes update the plan in
+ * place, without it). It is fully opaque from the first frame it is mounted (its visibility never
+ * waits on an animation), and fades out over the finished result once `finishing` is set.
  */
-export function GeneratingOverlay({ kind, finishing, onFinished }: Props) {
+export function GeneratingOverlay({ finishing, onFinished }: Props) {
   const c = usePlanPalette();
-  const { lead, title, steps } = COPY[kind];
   const [step, setStep] = useState(0);
   const opacity = useSharedValue(1);
 
   useEffect(() => {
-    const timer = setInterval(() => setStep((current) => Math.min(current + 1, steps.length - 1)), STEP_MILLIS);
+    const timer = setInterval(() => setStep((current) => Math.min(current + 1, STEPS.length - 1)), STEP_MILLIS);
     return () => clearInterval(timer);
-  }, [steps]);
+  }, []);
 
   useEffect(() => {
     if (!finishing) {
@@ -119,7 +102,7 @@ export function GeneratingOverlay({ kind, finishing, onFinished }: Props) {
     <Animated.View
       pointerEvents={finishing ? 'none' : 'auto'}
       accessibilityRole="progressbar"
-      accessibilityLabel={`${lead} ${title}`}
+      accessibilityLabel={`${LEAD} ${TITLE}`}
       accessibilityViewIsModal
       style={[StyleSheet.absoluteFill, styles.overlay, { backgroundColor: c.background }, fade]}>
       <Backdrop />
@@ -134,14 +117,14 @@ export function GeneratingOverlay({ kind, finishing, onFinished }: Props) {
       </View>
 
       <View style={styles.text}>
-        <Text style={[styles.lead, { color: c.textSecondary }]}>{lead}</Text>
-        <Text style={[styles.title, { color: c.text }]}>{title}</Text>
+        <Text style={[styles.lead, { color: c.textSecondary }]}>{LEAD}</Text>
+        <Text style={[styles.title, { color: c.text }]}>{TITLE}</Text>
         <Animated.Text
           key={step}
           entering={FadeIn.duration(260)}
           accessibilityLiveRegion="polite"
           style={[styles.step, { color: c.textSecondary }]}>
-          {steps[step]}…
+          {STEPS[step]}…
         </Animated.Text>
       </View>
 

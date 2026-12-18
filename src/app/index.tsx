@@ -7,7 +7,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Backdrop } from '@/components/plan/Art';
 import { ClarifyCard } from '@/components/plan/ClarifyCard';
-import { GeneratingOverlay, type LoadingKind } from '@/components/plan/GeneratingOverlay';
+import { GeneratingOverlay } from '@/components/plan/GeneratingOverlay';
 import { usePlanPalette } from '@/components/plan/palette';
 import { ImproveBar, PlanView } from '@/components/plan/PlanView';
 import { PlotSetupCard } from '@/components/plan/PlotSetupCard';
@@ -86,8 +86,8 @@ export default function HomeScreen() {
   const [savedOpen, setSavedOpen] = useState(false);
   /** Answering the open questions: in progress, or just understood (until the next answer). */
   const [clarify, setClarify] = useState<'idle' | 'updating' | 'understood'>('idle');
-  /** The request the full-screen loading screen is covering, until its result is on screen. */
-  const [loading, setLoading] = useState<LoadingKind | null>(null);
+  /** The full-screen loading screen is up: the first plan is being drawn, until it is on screen. */
+  const [loading, setLoading] = useState(false);
   /** The request behind the loading screen is done and its result is on screen: fade it out. */
   const [loadingDone, setLoadingDone] = useState(false);
 
@@ -125,12 +125,12 @@ export default function HomeScreen() {
     }
   }, []);
 
-  /** Like `run`, behind the full-screen loading screen. */
+  /** Like `run`, behind the full-screen loading screen. Only the first drawing of a plan uses it. */
   const runWithLoadingScreen = useCallback(
-    (kind: LoadingKind, label: string, work: () => Promise<void>) => {
+    (label: string, work: () => Promise<void>) => {
       Keyboard.dismiss();
       setLoadingDone(false);
-      setLoading(kind);
+      setLoading(true);
       void run(label, work).finally(() => {
         // Hold the loading screen for two more frames, so the result (or the error) is laid out
         // and painted underneath before it starts to fade away.
@@ -141,7 +141,7 @@ export default function HomeScreen() {
   );
 
   const hideLoadingScreen = useCallback(() => {
-    setLoading(null);
+    setLoading(false);
     setLoadingDone(false);
   }, []);
 
@@ -210,7 +210,7 @@ export default function HomeScreen() {
       reportLostSession();
       return;
     }
-    runWithLoadingScreen('generate', 'Drawing your floor plan…', async () => {
+    runWithLoadingScreen('Drawing your floor plan…', async () => {
       const generated = await generatePlan({ sessionId });
       setPlan(generated);
       setStage('plan');
@@ -223,7 +223,9 @@ export default function HomeScreen() {
       reportLostSession();
       return;
     }
-    runWithLoadingScreen('improve', 'Updating the plan…', async () => {
+    // No loading screen here: the current plan stays visible, with the progress line above the bar.
+    Keyboard.dismiss();
+    void run('Updating the plan…', async () => {
       const result = await improvePlan({ sessionId, ...input });
       if (!result.changed) {
         setNotice(
@@ -453,7 +455,7 @@ export default function HomeScreen() {
         </KeyboardAvoidingView>
       </SafeAreaView>
 
-      {loading && <GeneratingOverlay kind={loading} finishing={loadingDone} onFinished={hideLoadingScreen} />}
+      {loading && <GeneratingOverlay finishing={loadingDone} onFinished={hideLoadingScreen} />}
 
       <SavedPlansSheet visible={savedOpen} onClose={() => setSavedOpen(false)} onOpen={openSaved} />
     </View>
