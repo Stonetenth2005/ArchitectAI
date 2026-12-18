@@ -9,7 +9,7 @@ The LLM never draws. It only turns speech into structured intent; a deterministi
 | Mobile app | Expo SDK 58, React Native 0.88, React 19, Expo Router, `react-native-svg`, Reanimated 4 |
 | Backend | Node 22, Express 5, TypeScript, Zod 4, PostgreSQL (`pg`) |
 | AI | Google Gemini via `@google/genai` (default `gemini-3.5-flash-lite`), JSON mode, temperature 0 |
-| Deployed API | `https://architectai-tlda.onrender.com` |
+| Hosting | Backend on Render: `https://architectai-tlda.onrender.com` (the app uses this URL by default) |
 
 ## Contents
 
@@ -354,7 +354,7 @@ Accepted risks:
 
 Requirements: Node 22+, a PostgreSQL database, a Gemini API key.
 
-Backend:
+### Backend (local)
 
 ```bash
 cd backend
@@ -373,9 +373,8 @@ npm run dev             # http://localhost:5000, tables are created on boot
 | `RATE_LIMIT_PER_MINUTE` | no | 120 | Per-IP limit, all routes |
 | `AI_RATE_LIMIT_PER_MINUTE` | no | 20 | Per-IP limit, Gemini routes |
 
-Production: `npm run build && npm start` (build command and start command on Render).
 
-App:
+### App
 
 ```bash
 npm install
@@ -384,7 +383,30 @@ npx expo start
 
 The app points at the deployed API. To use a local backend, change `API_BASE_URL` in `src/config/api.ts`. Microphone recording needs a real device or a simulator with audio input.
 
-Checks:
+### Deployment
+
+The backend runs as a Render web service. Settings it needs (root directory `backend`):
+
+| Setting | Value |
+|---|---|
+| Build command | `npm install && npm run build` |
+| Start command | `npm start` |
+| Health check path | `/health` |
+| Environment | `GEMINI_API_KEY`, `DATABASE_URL` (set in the Render dashboard, never in the repo); `PORT` is provided by Render |
+
+Verified against the live service on 2026-12-18:
+
+```bash
+curl https://architectai-tlda.onrender.com/health
+# {"success":true,"message":"OK"}
+```
+
+- `/health` returns 200 with `X-Content-Type-Options: nosniff` and no `X-Powered-By`.
+- `/api/plans` returns `RateLimit-Limit: 120` and reads from the database.
+
+Rate limits are counted per caller IP, which the server reads through Render's proxy. A request line in the Render log (`--> GET /api/plans from <ip>`) should show the caller's public address. If it shows an internal `10.x` address instead, set `TRUST_PROXY=2`.
+
+### Checks
 
 ```bash
 npx tsc --noEmit && npx expo lint          # app
