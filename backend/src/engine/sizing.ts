@@ -91,6 +91,11 @@ export function normalizeRoomType(raw: string): string {
   return TYPE_ALIASES[slug] ?? (slug || "room");
 }
 
+/** Shortest usable side, in feet, for a room of this type. */
+export function minDimensionFor(type: string): number {
+  return sizingEntryFor(type).minDimension;
+}
+
 /** Finds the sizing row for a type, including variants such as "guest_bedroom" or "kids_bathroom". */
 function sizingEntryFor(type: string): SizingEntry {
   const exact = SIZING_TABLE[type];
@@ -301,14 +306,34 @@ export function sizeRooms(specs: readonly RoomSpec[], plot: PlotFt): { rooms: Si
       width = Math.min(area / height, plot.width);
     }
 
-    // Smallest the layout step may make this room: its floor area, and no side under the usable minimum.
+    // A side the user set explicitly is used exactly. The other side keeps the size worked out
+    // above (it is not scaled to compensate), and the plot is never exceeded.
+    const pinnedWidth = spec.targetWidthFt !== undefined;
+    const pinnedDepth = spec.targetDepthFt !== undefined;
+    if (pinnedWidth) {
+      if (spec.targetWidthFt! > plot.width) {
+        warnings.push(`${spec.label}: a width of ${spec.targetWidthFt} ft is wider than the plot, so ${plot.width} ft was used.`);
+      }
+      width = Math.min(spec.targetWidthFt!, plot.width);
+    }
+    if (pinnedDepth) {
+      if (spec.targetDepthFt! > plot.height) {
+        warnings.push(`${spec.label}: a depth of ${spec.targetDepthFt} ft is deeper than the plot, so ${plot.height} ft was used.`);
+      }
+      height = Math.min(spec.targetDepthFt!, plot.height);
+    }
+
+    // Smallest the layout step may make this room: its floor area, and no side under the usable
+    // minimum. A pinned side may not be shrunk at all.
     const floorScale = Math.min(1, Math.sqrt(floor / area));
     return {
       ...spec,
       width: round2(width),
       height: round2(height),
-      minWidth: round2(Math.min(width, Math.max(width * floorScale, entry.minDimension))),
-      minHeight: round2(Math.min(height, Math.max(height * floorScale, entry.minDimension))),
+      minWidth: pinnedWidth ? round2(width) : round2(Math.min(width, Math.max(width * floorScale, entry.minDimension))),
+      minHeight: pinnedDepth
+        ? round2(height)
+        : round2(Math.min(height, Math.max(height * floorScale, entry.minDimension))),
       minDimension: entry.minDimension,
       ...(entry.maxFillArea !== undefined ? { maxFillArea: Math.max(entry.maxFillArea, round2(width * height)) } : {}),
     };

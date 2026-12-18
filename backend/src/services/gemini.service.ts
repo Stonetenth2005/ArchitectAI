@@ -2,6 +2,7 @@ import { z } from "zod";
 import { ai, GEMINI_MODEL } from "../config/gemini.js";
 import {
   COMPASS_DIRECTIONS,
+  FILL_TO_EDGE_AXES,
   HOUSE_EDGES,
   planImprovementPatchSchema,
   RELATIONS,
@@ -317,6 +318,9 @@ ABSOLUTE RULES
 - Include only what the user asked for. Leave every other list empty.
 - Users speak Indian English, Hindi, or Hinglish. "bada karo"/"bigger" = larger; "chhota karo"/"smaller" = smaller; "hata do"/"remove" = remove; "ke bagal mein"/"ke paas" = next to; "left mein"/"baayein" = left; "right mein"/"daayein" = right; "aage"/"saamne" = front; "peeche" = back.
 
+THE PLOT IS LOCKED
+The plot dimensions (length, breadth, total area) are strictly fixed and cannot be extended, enlarged, shrunk or changed in any way. If the user asks to extend the plot, make the plot or land bigger or smaller, increase the land area, or give the plot new dimensions ("plot ko bada karo", "extend the plot to 40x50", "add 10 feet to the site"), do NOT try to honour it by resizing or adding rooms. Return a no-op patch: "plotChangeRequested": true, every list empty, and a "changeSummary" explaining that the plot dimensions are locked and a new plan must be started for a different plot. This applies even when the same instruction also asks for other changes. Making ROOMS bigger or smaller is fine and is NOT a plot change.
+
 PLAN ORIENTATION
 The plan is viewed from above with the FRONT of the house (road / entrance side) at the bottom.
 - "left_of" / "right_of": as seen on that plan.
@@ -328,7 +332,12 @@ FIELDS
 - "changeSummary": one short English sentence saying what will change (e.g. "Moved the pooja room to the left of bedroom 1 and made the kitchen larger."). If nothing can be applied, say so and why.
 - "addRooms": new rooms to add. "type" is a lowercase English singular noun ("bedroom", "bathroom", "study", "store room", "balcony"...). "count" only if more than one. "minAreaSqFt" only if the user states a size.
 - "removeRoomIds": ids of rooms to delete.
-- "resizeRooms": for each room to resize, "roomId" plus EITHER "targetAreaSqFt" (only when the user states an explicit size; convert to sq ft) OR "sizePreference": "spacious" for bigger/larger, "compact" for smaller, "standard" to reset.
+- "resizeRooms": for each room to resize, "roomId" plus ONE of these four kinds of change. Decide which kind the user means:
+  1. WHOLE-ROOM size ("make the kitchen bigger", "bedroom 2 should be 100 square feet", "smaller pooja room"): EITHER "targetAreaSqFt" (only when the user states an explicit area; convert to sq ft) OR "sizePreference": "spacious" for bigger/larger, "compact" for smaller, "standard" to reset. Do NOT set any width or depth field.
+  2. WIDTH only: the side along the front of the house, left to right ("wider", "narrower", "widen", "breadth", "chauda", "chaudai"). Use "widthDeltaFt" for a change by an amount ("widen the kitchen by 2 feet" -> 2, "1 foot narrower" -> -1) or "targetWidthFt" for an exact width ("make bedroom 1 width 14 ft" -> 14). Do NOT set "depthDeltaFt", "targetDepthFt", "targetAreaSqFt" or "sizePreference".
+  3. DEPTH only: the side running front to back ("deeper", "longer", "shorter", "depth", "length", "lamba", "lambai"). Use "depthDeltaFt" for a change by an amount ("reduce the depth of bathroom 2 by 1 ft" -> -1) or "targetDepthFt" for an exact depth ("make bedroom 1 depth 14 feet" -> 14). Do NOT set "widthDeltaFt", "targetWidthFt", "targetAreaSqFt" or "sizePreference".
+  All width/depth values are in FEET; convert metres (1 m = 3.28 ft). When the user names an axis but no amount ("widen the kitchen a bit", "make the living room deeper", "slightly narrower pooja room"), use a delta of 2 (or -2) for main rooms (living room, dining, bedrooms, kitchen, study) and 1 (or -1) for small rooms (bathroom, pooja room, store, utility, balcony). Set both a width and a depth field only if the user asks for both ("make the study 10 by 12 feet" -> "targetWidthFt": 10, "targetDepthFt": 12). Each room's current width and depth are listed under ROOMS.
+  4. STRETCH TO THE EDGE: when the user wants a room to take up the free space beside or behind it rather than a specific size ("till the edge", "up to the wall/boundary", "full width", "stretch the balcony across the front", "fill the empty space next to the kitchen", "kinare tak", "poori chaudai"), set "fillToEdge" and no other size field: "width" for sideways (left/right edge, "across the front", "full width", empty space beside the room), "depth" for front-to-back (front/back edge, empty space behind or in front of the room, "full depth"), "both" when the user just says to fill the empty space around the room or names no direction. If several rooms are named ("fill the empty space at the back with bathroom 1 and bathroom 2"), add one entry per room.
 - "addConstraints": positioning rules, each one of:
   - { "type": "relative", "subject": id, "relation": ${quoted(RELATIONS)}, "target": id }  -> "move X to the left of Y", "put X behind Y"
   - { "type": "adjacent", "subject": id, "target": id }  -> "X next to / beside / attached to Y"
@@ -348,15 +357,16 @@ Return a single JSON object, no markdown, with exactly this shape. Omit optional
   "changeSummary": string,
   "addRooms": [{ "type": string, "count"?: integer >= 1, "minAreaSqFt"?: number }],
   "removeRoomIds": string[],
-  "resizeRooms": [{ "roomId": string, "sizePreference"?: ${quoted(SIZE_PREFERENCES)}, "targetAreaSqFt"?: number }],
+  "resizeRooms": [{ "roomId": string, "sizePreference"?: ${quoted(SIZE_PREFERENCES)}, "targetAreaSqFt"?: number, "targetWidthFt"?: number, "targetDepthFt"?: number, "widthDeltaFt"?: number, "depthDeltaFt"?: number, "fillToEdge"?: ${quoted(FILL_TO_EDGE_AXES)} }],
   "addConstraints": [ ...constraint objects as above ],
-  "removeConstraintIndexes": integer[]
+  "removeConstraintIndexes": integer[],
+  "plotChangeRequested": boolean
 }`;
 
 export interface InterpretImprovementInput {
   plot: Plot;
   /** The rooms of the latest plan version, with the exact IDs the patch must use. */
-  rooms: { id: string; label: string; areaSqFt: number }[];
+  rooms: { id: string; label: string; areaSqFt: number; widthFt: number; depthFt: number }[];
   /** The latest version's rules, in index order. */
   constraints: PersistentConstraint[];
   instructionText?: string;
@@ -378,7 +388,7 @@ export async function interpretImprovement(input: InterpretImprovementInput): Pr
 
   const context = [
     describePlot(input.plot),
-    `ROOMS:\n${input.rooms.map((r) => `- ${r.id} ("${r.label}", ${Math.round(r.areaSqFt)} sq ft)`).join("\n")}`,
+    `ROOMS:\n${input.rooms.map((r) => `- ${r.id} ("${r.label}", ${Math.round(r.areaSqFt)} sq ft, width ${r.widthFt} ft, depth ${r.depthFt} ft)`).join("\n")}`,
     `RULES:\n${input.constraints.length ? input.constraints.map((c, i) => `${i}. ${JSON.stringify(c)}`).join("\n") : "(none)"}`,
     input.instructionText ? `INSTRUCTION (typed):\n${input.instructionText}` : null,
     audioBase64 ? "INSTRUCTION (audio): see the attached recording." : null,

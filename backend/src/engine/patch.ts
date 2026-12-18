@@ -1,7 +1,7 @@
 import type { PersistentConstraint, PlanImprovementPatch, SpatialConstraint } from "../schemas/improvement.schema.js";
 import { describeConstraint, roomsInConstraint } from "./constraints.js";
-import { createRoomSpecs, normalizeRoomType } from "./sizing.js";
-import type { PlanState, RoomSpec } from "./types.js";
+import { createRoomSpecs, minDimensionFor, normalizeRoomType } from "./sizing.js";
+import { round2, type PlacedRoom, type PlanState, type RoomSpec } from "./types.js";
 
 const MAX_ADDED_PER_ENTRY = 10;
 const MAX_ROOMS_TOTAL = 60;
@@ -64,6 +64,17 @@ function conflicts(existing: PersistentConstraint, incoming: PersistentConstrain
   }
 }
 
+/** Shown whenever an instruction tries to change the plot itself. */
+export const PLOT_LOCKED_MESSAGE =
+  "Plot dimensions are fixed and cannot be extended. Please start a new plan with larger dimensions.";
+
+/** Removes one axis from a room's "stretch to the edge" setting. */
+function dropEdge(room: RoomSpec, axis: "width" | "depth"): void {
+  if (room.fillToEdge === undefined) return;
+  if (room.fillToEdge === "both") room.fillToEdge = axis === "width" ? "depth" : "width";
+  else if (room.fillToEdge === axis) delete room.fillToEdge;
+}
+
 export interface PatchResult {
   state: PlanState;
   /** Things the user should know: parts of the instruction that could not be applied, and why. */
@@ -72,6 +83,8 @@ export interface PatchResult {
   changed: boolean;
   /** Pairs of room IDs the user asked to exchange places, in the order given. */
   swaps: [string, string][];
+  /** True when the instruction was refused because it asked to change the plot. */
+  plotLocked: boolean;
 }
 
 /**
@@ -79,8 +92,23 @@ export interface PatchResult {
  * WHAT to change; this decides exactly how the room list and constraint list change.
  *
  * Order: remove constraints -> remove rooms -> add rooms -> resize -> add constraints / swaps.
+ *
+ * The plot is not part of PlanState and no patch field can carry plot dimensions, so nothing
+ * here can alter it. An instruction that asked for a plot change is refused whole: none of its
+ * other edits are applied either.
+ *
+ * `previousRooms` is the drawing being changed. It is needed for relative single-axis resizes
+ * ("2 ft wider"), which are measured from the room's current size.
  */
-export function applyImprovementPatch(current: PlanState, patch: PlanImprovementPatch): PatchResult {
+export function applyImprovementPatch(
+  current: PlanState,
+  patch: PlanImprovementPatch,
+  previousRooms: readonly PlacedRoom[] = [],
+): PatchResult {
+  if (patch.plotChangeRequested) {
+    return { state: current, notes: [PLOT_LOCKED_MESSAGE], changed: false, swaps: [], plotLocked: true };
+  }
+
   const notes: string[] = [];
   const swaps: [string, string][] = [];
   let changed = false;
@@ -142,19 +170,86 @@ export function applyImprovementPatch(current: PlanState, patch: PlanImprovement
       notes.push(`Could not find a room called "${resize.roomId}" to resize.`);
       continue;
     }
-    if (resize.targetAreaSqFt === undefined && resize.sizePreference === undefined) continue;
 
+    // Whole-room size: an explicit area or a size preference. It replaces any single-side setting.
     if (resize.targetAreaSqFt !== undefined) {
       room.targetAreaSqFt = resize.targetAreaSqFt;
       delete room.sizePreference;
+      delete room.targetWidthFt;
+      delete room.targetDepthFt;
+      delete room.fillToEdge;
       // An earlier "at least X sq ft" must not silently override an explicit smaller size.
       if (room.minAreaSqFt !== undefined && room.minAreaSqFt > resize.targetAreaSqFt) delete room.minAreaSqFt;
-    } else {
-      room.sizePreference = resize.sizePreference!;
+      changed = true;
+    } else if (resize.sizePreference !== undefined) {
+      room.sizePreference = resize.sizePreference;
       delete room.targetAreaSqFt;
+      delete room.targetWidthFt;
+      delete room.targetDepthFt;
+      delete room.fillToEdge;
       if (resize.sizePreference === "compact") delete room.minAreaSqFt;
+      changed = true;
     }
-    changed = true;
+
+    // Single side: width (x) and/or depth (y). The side asked for is set, and the side NOT asked
+    // for is locked at the size it is drawn at now, so widening a room can never change its depth
+    // (and the reverse), in this version or any later one. Both locks stay until the user resizes
+    // this room again.
+    const drawn = previousRooms.find((placed) => placed.id === room.id);
+    const minSide = minDimensionFor(room.type);
+    const setSide = (
+      axis: "width" | "depth",
+      target: number | undefined,
+      delta: number | undefined,
+      currentSize: number | undefined,
+    ): boolean => {
+      let wanted: number;
+      if (target !== undefined) {
+        wanted = target;
+      } else if (delta !== undefined && delta !== 0) {
+        if (currentSize === undefined) {
+          notes.push(`${room.label} has not been drawn yet, so its ${axis} could not be changed by an amount.`);
+          return false;
+        }
+        wanted = currentSize + delta;
+      } else {
+        return false;
+      }
+      if (wanted < minSide) {
+        notes.push(`${room.label}: the ${axis} cannot go below ${minSide} ft, so ${minSide} ft was used.`);
+        wanted = minSide;
+      }
+      wanted = round2(wanted);
+      if (axis === "width") room.targetWidthFt = wanted;
+      else room.targetDepthFt = wanted;
+      // An exact size on this side replaces an earlier "stretch to the edge" on it.
+      dropEdge(room, axis);
+      // An explicit area cannot also hold once a side is fixed; the newer instruction wins.
+      delete room.targetAreaSqFt;
+      changed = true;
+      return true;
+    };
+    const widthSet = setSide("width", resize.targetWidthFt, resize.widthDeltaFt, drawn?.width);
+    const depthSet = setSide("depth", resize.targetDepthFt, resize.depthDeltaFt, drawn?.height);
+
+    // Lock the untouched side at its drawn size, unless it already has a lock of its own.
+    if (drawn && widthSet && !depthSet && room.targetDepthFt === undefined) room.targetDepthFt = drawn.height;
+    if (drawn && depthSet && !widthSet && room.targetWidthFt === undefined) room.targetWidthFt = drawn.width;
+
+    // Stretch to the edge. The stretched side loses any exact size it had; as with any one-sided
+    // change, the other side is locked at its drawn size unless it is being stretched as well.
+    if (resize.fillToEdge !== undefined) {
+      const had = room.fillToEdge;
+      const width = resize.fillToEdge !== "depth" || had === "width" || had === "both";
+      const depth = resize.fillToEdge !== "width" || had === "depth" || had === "both";
+      room.fillToEdge = width && depth ? "both" : width ? "width" : "depth";
+      delete room.targetAreaSqFt;
+      if (resize.fillToEdge !== "depth") delete room.targetWidthFt;
+      if (resize.fillToEdge !== "width") delete room.targetDepthFt;
+      if (drawn && !depth && room.targetDepthFt === undefined) room.targetDepthFt = drawn.height;
+      if (drawn && !width && room.targetWidthFt === undefined) room.targetWidthFt = drawn.width;
+      changed = true;
+    }
   }
 
   // 5. Add constraints. A swap is a one-off exchange of places (carried out by the engine against
@@ -206,7 +301,7 @@ export function applyImprovementPatch(current: PlanState, patch: PlanImprovement
     }
   }
 
-  return { state: { ...current, rooms, constraints }, notes, changed, swaps };
+  return { state: { ...current, rooms, constraints }, notes, changed, swaps, plotLocked: false };
 }
 
 /** Swaps room references for real IDs. Returns a note (string) when the constraint can't be used. */

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ClarifyCard } from '@/components/plan/ClarifyCard';
@@ -7,7 +7,7 @@ import { usePlanPalette } from '@/components/plan/palette';
 import { PlanView } from '@/components/plan/PlanView';
 import { PlotSetupCard } from '@/components/plan/PlotSetupCard';
 import { SavedPlansSheet } from '@/components/plan/SavedPlansSheet';
-import { Busy, Message, RecordingStatus } from '@/components/plan/ui';
+import { Busy, Button, Message, RecordingStatus } from '@/components/plan/ui';
 import { BottomTabInset, MaxContentWidth } from '@/constants/theme';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import {
@@ -33,6 +33,10 @@ type MicTarget = 'describe' | 'reply' | 'improve';
 
 const DEFAULT_LENGTH = '40';
 const DEFAULT_BREADTH = '30';
+
+const START_OVER_TITLE = 'Start over?';
+const START_OVER_MESSAGE =
+  'This will clear the current screen and start a new plot. Your previous plan stays in Saved Plans.';
 
 export default function HomeScreen() {
   const c = usePlanPalette();
@@ -156,17 +160,39 @@ export default function HomeScreen() {
     });
   };
 
+  /**
+   * Back to an empty Plot Setup screen. Only this device's "active plan" pointer is cleared; the
+   * session stays on the server and in Saved Plans.
+   */
   const startNewPlan = () => {
     void mic.cancelRecording();
+    mic.clearError();
     void clearActivePlan();
     setMicTarget(null);
     setSessionId(null);
     setSessionPlot(null);
     setRequirements(null);
     setPlan(null);
+    setBusy(null);
     setError(null);
     setNotice(null);
+    setLength(DEFAULT_LENGTH);
+    setBreadth(DEFAULT_BREADTH);
+    setUnit('ft');
     setStage('setup');
+  };
+
+  /** Asks first, because the screen being cleared may hold work the user has not finished. */
+  const confirmStartOver = () => {
+    if (Platform.OS === 'web') {
+      // Alert.alert does nothing in a browser, so use the browser's own confirmation there.
+      if (globalThis.confirm?.(`${START_OVER_TITLE}\n\n${START_OVER_MESSAGE}`)) startNewPlan();
+      return;
+    }
+    Alert.alert(START_OVER_TITLE, START_OVER_MESSAGE, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Start Over', style: 'destructive', onPress: startNewPlan },
+    ]);
   };
 
   const openSaved = (session: SessionSummary) => {
@@ -256,7 +282,7 @@ export default function HomeScreen() {
                 busy={isBusy}
                 onImproveText={(instructionText) => improve({ instructionText })}
                 onToggleVoiceImprove={() => void toggleMic('improve', improve)}
-                onNewPlan={startNewPlan}
+                onStartOver={confirmStartOver}
               />
             )}
 
@@ -266,13 +292,12 @@ export default function HomeScreen() {
             {notice && !isBusy && !shownError && <Message kind="notice">{notice}</Message>}
 
             {stage === 'review' && (
-              <Pressable
-                accessibilityRole="button"
+              <Button
+                title="Start Over"
+                variant="secondary"
+                onPress={confirmStartOver}
                 disabled={isBusy || mic.isRecording}
-                onPress={startNewPlan}
-                style={({ pressed }) => [styles.startOver, (pressed || isBusy || mic.isRecording) && styles.dimmed]}>
-                <Text style={[styles.link, { color: c.textSecondary }]}>Start over</Text>
-              </Pressable>
+              />
             )}
           </ScrollView>
         </KeyboardAvoidingView>
@@ -316,10 +341,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
     textDecorationLine: 'underline',
-  },
-  startOver: {
-    alignSelf: 'center',
-    paddingVertical: 8,
   },
   dimmed: {
     opacity: 0.5,

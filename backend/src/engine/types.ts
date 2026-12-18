@@ -1,4 +1,4 @@
-import type { PersistentConstraint, SizePreference } from "../schemas/improvement.schema.js";
+import type { FillToEdge, PersistentConstraint, SizePreference } from "../schemas/improvement.schema.js";
 import type { ExtractedRequirements, Plot } from "../schemas/plan.schema.js";
 
 /**
@@ -30,6 +30,16 @@ export interface RoomSpec {
   minAreaSqFt?: number;
   targetAreaSqFt?: number;
   sizePreference?: SizePreference;
+  /** Exact width (x, along the frontage) the user asked for, in feet. Never auto-resized. */
+  targetWidthFt?: number;
+  /** Exact depth (y, front to back) the user asked for, in feet. Never auto-resized. */
+  targetDepthFt?: number;
+  /**
+   * The user asked for this room to be stretched "to the edge" along this axis. The plot-fill
+   * pass then gives it all the free space on that axis, without the automatic area and
+   * aspect-ratio caps (those exist to stop the engine over-stretching rooms on its own).
+   */
+  fillToEdge?: FillToEdge;
   /** ID of the room this one is attached to (e.g. a bathroom attached to master_bedroom_1). */
   attachedTo?: string;
   /**

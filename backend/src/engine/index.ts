@@ -3,7 +3,7 @@ import { DEFAULT_FACING } from "./constraints.js";
 import { plotToFeet, sizeRooms } from "./sizing.js";
 import { solveLayout } from "./solver.js";
 import { applySwaps } from "./swap.js";
-import type { PlacedRoom, PlanPlot, PlanState, ValidationResult } from "./types.js";
+import type { PlacedRoom, PlanPlot, PlanState, SizedRoom, ValidationResult } from "./types.js";
 import { validateLayout } from "./validator.js";
 
 export interface BuiltPlan {
@@ -33,6 +33,11 @@ export interface BuildOptions {
    * without it.
    */
   maximizePlotArea?: boolean;
+  /**
+   * Dimensions (feet) the plot is locked to, normally those of the version being changed. The
+   * plan is invalid if `plot` does not convert to exactly these.
+   */
+  lockedPlot?: { width: number; height: number };
 }
 
 /**
@@ -83,7 +88,7 @@ export function buildPlan(plot: Plot, initialState: PlanState, options: BuildOpt
       swapPartners,
       maximizePlotArea: fill,
     });
-    const validation = validateLayout({ plot: plotFt, rooms: solved.rooms, constraints: state.constraints, facing, warnings: [] });
+    const validation = validateLayout({ plot: plotFt, rooms: solved.rooms, constraints: state.constraints, facing, warnings: [], lockedPlot: options.lockedPlot ?? plotFt });
     return { solved, validation };
   };
 
@@ -103,7 +108,7 @@ export function buildPlan(plot: Plot, initialState: PlanState, options: BuildOpt
 
   if (!solved.fits) {
     warnings.push("The requested rooms do not fit on this plot on one floor, even at reduced sizes. Remove or shrink some rooms.");
-  } else if (solved.scale < 1) {
+  } else if (solved.scale < 1 && shrinkIsVisible(sized.rooms, solved.rooms, validation.utilizationPercent)) {
     warnings.push(`Rooms were shrunk a further ${Math.round((1 - solved.scale) * 100)}% per side to fit the plot.`);
   }
   validation = { ...validation, warnings: [...warnings, ...validation.warnings] };
@@ -117,6 +122,18 @@ export function buildPlan(plot: Plot, initialState: PlanState, options: BuildOpt
   };
 }
 
-export { applyImprovementPatch } from "./patch.js";
+/**
+ * The packer may shrink rooms to make everything fit before the fill pass stretches them back
+ * out. That is only worth telling the user when it shows in the result: a room ended up smaller
+ * than the size it was meant to have, or the plan leaves a good part of the plot unused.
+ */
+function shrinkIsVisible(requested: readonly SizedRoom[], placed: readonly PlacedRoom[], utilizationPercent: number): boolean {
+  if (utilizationPercent < 90) return true;
+  const wanted = new Map(requested.map((room) => [room.id, room.width * room.height]));
+  return placed.some((room) => room.area < (wanted.get(room.id) ?? 0) * 0.99);
+}
+
+export { applyImprovementPatch, PLOT_LOCKED_MESSAGE } from "./patch.js";
+export { plotToFeet } from "./sizing.js";
 export { initialPlanState } from "./sizing.js";
 export type * from "./types.js";

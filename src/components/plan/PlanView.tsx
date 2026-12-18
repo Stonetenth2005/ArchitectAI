@@ -13,11 +13,12 @@ type Props = {
   busy: boolean;
   onImproveText: (instruction: string) => void;
   onToggleVoiceImprove: () => void;
-  onNewPlan: () => void;
+  /** Asks for confirmation, then returns to Plot Setup. */
+  onStartOver: () => void;
 };
 
 /** Step 3: the drawing, plus a bar to change it by typing or speaking. */
-export function PlanView({ plan, recording, busy, onImproveText, onToggleVoiceImprove, onNewPlan }: Props) {
+export function PlanView({ plan, recording, busy, onImproveText, onToggleVoiceImprove, onStartOver }: Props) {
   const c = usePlanPalette();
   const [instruction, setInstruction] = useState('');
   const locked = busy || recording;
@@ -65,7 +66,7 @@ export function PlanView({ plan, recording, busy, onImproveText, onToggleVoiceIm
         </View>
       </Card>
 
-      <Button title="New plan" variant="secondary" onPress={onNewPlan} disabled={locked} />
+      <Button title="Start Over" variant="secondary" onPress={onStartOver} disabled={locked} />
     </View>
   );
 }

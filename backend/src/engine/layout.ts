@@ -38,6 +38,9 @@ export interface PackResult {
  * narrows that row's flexible rooms just enough for the row to fit. Each keeps its area by
  * getting deeper, within the same limits as any reshape. If that is not enough the sizes are
  * left alone and the row wraps as usual. Mutates `sizes`.
+ *
+ * A row that holds a room with a user-set width and is still too wide is fitted by narrowing
+ * only its other rooms, in proportion to what each can spare, never below a usable width.
  */
 function fitFlexibleRoomsToRows(
   plot: PlotFt,
@@ -70,7 +73,12 @@ function fitFlexibleRoomsToRows(
         return { index, spare: Math.max(0, width - narrowest) };
       });
     const spare = give.reduce((sum, g) => sum + g.spare, 0);
-    if (spare < excess) continue;
+    if (spare < excess) {
+      if (run.some((index) => rooms[index]!.targetWidthFt !== undefined)) {
+        narrowUnpinnedRooms(run, rooms, sizes, excess);
+      }
+      continue;
+    }
 
     for (const { index, spare: own } of give) {
       const size = sizes[index]!;
@@ -80,6 +88,26 @@ function fitFlexibleRoomsToRows(
       const height = round2(area / width);
       if (height <= plot.height) sizes[index] = { width, height };
     }
+  }
+}
+
+/** Narrows the rooms of a row that have no user-set size until the row is `excess` feet narrower. */
+function narrowUnpinnedRooms(
+  run: readonly number[],
+  rooms: readonly SizedRoom[],
+  sizes: { width: number; height: number }[],
+  excess: number,
+): void {
+  const give = run
+    .filter((index) => rooms[index]!.targetWidthFt === undefined && rooms[index]!.targetAreaSqFt === undefined)
+    .map((index) => ({ index, spare: Math.max(0, sizes[index]!.width - rooms[index]!.minDimension) }));
+  const spare = give.reduce((sum, g) => sum + g.spare, 0);
+  if (spare < excess) return; // cannot fit this way; the row wraps as usual
+
+  for (const { index, spare: own } of give) {
+    const size = sizes[index]!;
+    // Round down so the row is guaranteed to fit.
+    sizes[index] = { width: Math.floor((size.width - (excess * own) / spare) * 100) / 100, height: size.height };
   }
 }
 

@@ -4,6 +4,8 @@ import {
   applyImprovementPatch,
   buildPlan,
   initialPlanState,
+  PLOT_LOCKED_MESSAGE,
+  plotToFeet,
   type BuiltPlan,
   type PlacedRoom,
   type PlanPlot,
@@ -106,7 +108,14 @@ export async function generatePlan(sessionId: string, clientId: string): Promise
   }
 
   const initial = initialPlanState(session.requirements);
-  const built = buildPlan(session.plot, initial.state, { warnings: initial.warnings });
+  const built = buildPlan(session.plot, initial.state, {
+    warnings: initial.warnings,
+    lockedPlot: plotToFeet(session.plot),
+  });
+  // A plan that breaks the hard rules (a room outside the fixed plot, an overlap) is never stored.
+  if (!built.validation.isValid) {
+    throw new PlanStateError(422, `These rooms cannot be laid out on this plot: ${built.validation.errors.join(" ")}`);
+  }
 
   const versionNumber = await inTransaction((client) => insertVersion(client, sessionId, clientId, null, built));
 
@@ -162,7 +171,13 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
 
   const request: InterpretImprovementInput = {
     plot: session.plot,
-    rooms: version.layout_json.rooms.map((room) => ({ id: room.id, label: room.label, areaSqFt: room.area })),
+    rooms: version.layout_json.rooms.map((room) => ({
+      id: room.id,
+      label: room.label,
+      areaSqFt: room.area,
+      widthFt: room.width,
+      depthFt: room.height,
+    })),
     constraints: currentState.constraints,
     instructionText: input.instructionText,
     audioBase64: input.audioBase64,
@@ -178,8 +193,12 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     throw err;
   }
 
-  const applied = applyImprovementPatch(currentState, patch);
+  const applied = applyImprovementPatch(currentState, patch, version.layout_json.rooms);
 
+  if (applied.plotLocked) {
+    // The plot can never be changed by an instruction. Nothing is applied and no version is stored.
+    return unchanged(PLOT_LOCKED_MESSAGE, false);
+  }
   if (!applied.changed) {
     // Nothing to rebuild; hand back the current version with the reasons.
     return unchanged(patch.changeSummary, false, applied.notes);
@@ -193,7 +212,18 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     warnings: applied.notes,
     previousRooms: version.layout_json.rooms,
     swaps: applied.swaps,
+    // The plot stays exactly what the current drawing was made for.
+    lockedPlot: version.layout_json.plot,
   });
+  if (!built.validation.isValid) {
+    // E.g. too many rooms for the plot even at minimum sizes. The plot is not grown to make
+    // room; the change is refused and the current version stands.
+    return unchanged(
+      `That change does not fit on the fixed ${built.plot.width} x ${built.plot.height} ft plot, so nothing was changed.`,
+      false,
+      built.validation.errors,
+    );
+  }
   const instruction = patch.transcript.trim() || input.instructionText || "(voice instruction)";
 
   const versionNumber = await inTransaction(async (client) => {

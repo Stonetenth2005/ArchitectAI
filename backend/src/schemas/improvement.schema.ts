@@ -28,6 +28,9 @@ export const spatialConstraintSchema = z.discriminatedUnion("type", [
 ]);
 
 /** What the LLM returns for one improvement instruction. Applied deterministically by the engine. */
+export const FILL_TO_EDGE_AXES = ["width", "depth", "both"] as const;
+export type FillToEdge = (typeof FILL_TO_EDGE_AXES)[number];
+
 export const planImprovementPatchSchema = z.object({
   transcript: z.string(),
   changeSummary: z.string(),
@@ -47,11 +50,26 @@ export const planImprovementPatchSchema = z.object({
         roomId: roomRef,
         sizePreference: z.enum(SIZE_PREFERENCES).optional(),
         targetAreaSqFt: z.number().positive().optional(),
+        // Single-axis changes, always in feet. Width runs along the frontage (x); depth runs
+        // front to back (y). A target sets the side exactly; a delta changes it from its current size.
+        targetWidthFt: z.number().positive().optional(),
+        targetDepthFt: z.number().positive().optional(),
+        widthDeltaFt: z.number().min(-200).max(200).optional(),
+        depthDeltaFt: z.number().min(-200).max(200).optional(),
+        // "Till the edge" / "full width" / "fill the empty space": stretch the room along this axis
+        // as far as its row allows, ignoring the automatic size caps.
+        fillToEdge: z.enum(FILL_TO_EDGE_AXES).optional(),
       }),
     )
     .default([]),
   addConstraints: z.array(spatialConstraintSchema).default([]),
   removeConstraintIndexes: z.array(z.number().int().min(0)).default([]),
+  /**
+   * True when the user asked to change the plot itself (bigger, extended, different dimensions).
+   * The plot is fixed for the life of a session, so such an instruction is refused as a whole.
+   * Note there is deliberately no field anywhere in a patch that carries plot dimensions.
+   */
+  plotChangeRequested: z.boolean().default(false),
 });
 
 /** Request body for POST /api/plans/generate. */

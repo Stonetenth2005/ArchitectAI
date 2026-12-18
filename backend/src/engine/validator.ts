@@ -16,10 +16,25 @@ export function validateLayout(input: {
   facing: FacingDirection;
   /** Warnings collected earlier in the pipeline (sizing, patch application). */
   warnings?: readonly string[];
+  /**
+   * The plot this plan is locked to (the session's plot, or the plot of the version being
+   * changed). A layout built for any other dimensions is invalid.
+   */
+  lockedPlot?: Pick<PlotFt, "width" | "height">;
 }): ValidationResult {
   const { plot, rooms, constraints, facing } = input;
   const errors: string[] = [];
   const warnings: string[] = [...(input.warnings ?? [])];
+
+  if (![plot.width, plot.height].every((side) => Number.isFinite(side) && side > 0)) {
+    errors.push("The plot has invalid dimensions.");
+  }
+  const locked = input.lockedPlot;
+  if (locked && (Math.abs(plot.width - locked.width) > EPSILON || Math.abs(plot.height - locked.height) > EPSILON)) {
+    errors.push(
+      `The plot is fixed at ${locked.width} x ${locked.height} ft, but this layout was built for ${plot.width} x ${plot.height} ft.`,
+    );
+  }
 
   if (rooms.length === 0) errors.push("The plan has no rooms.");
 
@@ -37,7 +52,7 @@ export function validateLayout(input: {
       room.y >= 0 &&
       room.x + room.width <= plot.width + EPSILON &&
       room.y + room.height <= plot.height + EPSILON;
-    if (!inside) errors.push(`${room.label} extends outside the plot.`);
+    if (!inside) errors.push(`${room.label} extends outside the fixed ${plot.width} x ${plot.height} ft plot.`);
   }
 
   for (let i = 0; i < rooms.length; i++) {

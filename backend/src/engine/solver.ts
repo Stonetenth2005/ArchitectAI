@@ -29,10 +29,15 @@ const ZONE_RANK: Record<Zone, number> = { public: 0, service: 1, private: 2 };
 
 /** Rooms that may be reshaped to fit: those a rule places beside another room, and swapped rooms. */
 export function flexibleRoomIds(rooms: readonly SizedRoom[], constraints: readonly PersistentConstraint[]): Set<string> {
-  return new Set([
+  const flexible = new Set([
     ...constraints.filter((c) => c.type === "relative").map((c) => c.subject),
     ...rooms.filter((room) => room.flexible).map((room) => room.id),
   ]);
+  // A room with a side the user set exactly is never reshaped.
+  for (const room of rooms) {
+    if (room.targetWidthFt !== undefined || room.targetDepthFt !== undefined) flexible.delete(room.id);
+  }
+  return flexible;
 }
 
 /** Rooms a relative rule is positioning; they are free to change row. */

@@ -4,6 +4,8 @@ import { round2, type PlacedRoom, type PlotFt, type SizedRoom } from "./types.js
 const MIN_GAP = 0.05;
 /** A stretched room is never more than this many times longer than it is wide. */
 const MAX_FILL_ASPECT = 2.5;
+/** A strip this thin (feet) left at the back of the plot is closed by deepening the last row. */
+const BACK_SNAP = 0.5;
 /** How much of the spare depth a row of only small utility rooms gets, relative to a row of main rooms. */
 const UTILITY_ROW_WEIGHT = 0.35;
 
@@ -11,8 +13,13 @@ const floor2 = (n: number): number => Math.floor(n * 100 + 1e-6) / 100;
 
 interface Cell {
   room: PlacedRoom;
-  /** Explicitly sized by the user: never stretched. */
-  fixed: boolean;
+  /** Width set by the user (explicit width or explicit area): never widened. */
+  fixedWidth: boolean;
+  /** Depth set by the user (explicit depth or explicit area): never deepened. */
+  fixedDepth: boolean;
+  /** The user asked for the room to run to the edge on this axis: it takes the free space, uncapped. */
+  edgeWidth: boolean;
+  edgeDepth: boolean;
   /** Largest area the room may be stretched to (Infinity for main rooms). */
   maxArea: number;
   width: number;
@@ -21,7 +28,8 @@ interface Cell {
 
 /** Deepest a room of this width may be made, given the row depth on offer. */
 function heightFor(cell: Cell, rowHeight: number): number {
-  if (cell.fixed) return cell.room.height;
+  if (cell.fixedDepth) return cell.room.height;
+  if (cell.edgeDepth) return Math.max(cell.room.height, rowHeight);
   const limit = Math.min(rowHeight, MAX_FILL_ASPECT * cell.width, cell.maxArea / cell.width);
   return Math.max(cell.room.height, limit);
 }
@@ -39,11 +47,19 @@ function fillRow(cells: Cell[], plotWidth: number, rowHeight: number): number {
   // 1. Width: share what is left of the row between the rooms that can still grow, in
   //    proportion to their widths. A room stops at its aspect-ratio or area cap.
   const widest = (cell: Cell): number =>
-    cell.fixed
+    cell.fixedWidth
       ? cell.room.width
       : Math.max(cell.room.width, Math.min(MAX_FILL_ASPECT * cell.height, cell.maxArea / cell.height));
 
   let remaining = plotWidth - cells.reduce((sum, cell) => sum + cell.width, 0);
+
+  // Rooms the user asked to run to the edge come first and take all the free width between them.
+  const toEdge = cells.filter((cell) => cell.edgeWidth && !cell.fixedWidth);
+  if (toEdge.length > 0 && remaining > 0) {
+    const base = toEdge.reduce((sum, cell) => sum + cell.room.width, 0);
+    for (const cell of toEdge) cell.width += (remaining * cell.room.width) / base;
+    remaining = 0;
+  }
   for (let pass = 0; pass <= cells.length && remaining > MIN_GAP; pass++) {
     const growable = cells.filter((cell) => widest(cell) - cell.width > 1e-6);
     if (growable.length === 0) break;
@@ -65,6 +81,14 @@ function fillRow(cells: Cell[], plotWidth: number, rowHeight: number): number {
     cell.height = floor2(heightFor(cell, rowHeight));
     depth = Math.max(depth, cell.height);
   }
+
+  // Rounding down can leave a hair's width at the end of the row; give it to one room so a
+  // filled row ends exactly on the plot edge.
+  const sliver = round2(plotWidth - cells.reduce((sum, cell) => sum + cell.width, 0));
+  if (sliver > 0 && sliver <= MIN_GAP) {
+    const taker = toEdge.at(-1) ?? cells.filter((cell) => !cell.fixedWidth && cell.width > cell.room.width).at(-1);
+    if (taker) taker.width = round2(taker.width + sliver);
+  }
   return depth;
 }
 
@@ -74,7 +98,8 @@ function fillRow(cells: Cell[], plotWidth: number, rowHeight: number): number {
  * until the plan reaches the back of the plot.
  *
  * Rooms keep their row and their order, so nothing overlaps and nothing changes places. A room
- * the user gave an explicit size is left exactly as it is; small utility rooms stop at a sensible
+ * the user gave an explicit area is left exactly as it is, and one given an explicit width or
+ * depth keeps that side exactly; small utility rooms stop at a sensible
  * maximum area; no room is stretched past MAX_FILL_ASPECT. Space those limits leave unused stays
  * empty rather than being forced onto a room.
  */
@@ -84,6 +109,12 @@ export function fillPlotSpace(
   specs: ReadonlyMap<string, SizedRoom>,
 ): PlacedRoom[] {
   if (placed.length === 0) return [];
+  // The plot is a fixed boundary: this pass only ever grows rooms into space inside it. If the
+  // packed layout already reaches past the plot there is nothing to fill, and it is returned as is.
+  const overflows = placed.some(
+    (room) => room.x + room.width > plot.width + 0.01 || room.y + room.height > plot.height + 0.01,
+  );
+  if (overflows) return placed.map((room) => ({ ...room }));
 
   // Rooms that share a front edge form a row (that is how the packer builds them).
   const rows: Cell[][] = [];
@@ -96,7 +127,10 @@ export function fillPlotSpace(
     const spec = specs.get(room.id);
     rows[rows.length - 1]!.push({
       room,
-      fixed: spec?.targetAreaSqFt !== undefined,
+      fixedWidth: spec?.targetAreaSqFt !== undefined || spec?.targetWidthFt !== undefined,
+      fixedDepth: spec?.targetAreaSqFt !== undefined || spec?.targetDepthFt !== undefined,
+      edgeWidth: spec?.fillToEdge === "width" || spec?.fillToEdge === "both",
+      edgeDepth: spec?.fillToEdge === "depth" || spec?.fillToEdge === "both",
       maxArea: spec?.maxFillArea ?? Infinity,
       width: room.width,
       height: room.height,
@@ -105,7 +139,7 @@ export function fillPlotSpace(
 
   const baseDepth = rows.map((cells) => Math.max(...cells.map((cell) => cell.room.height)));
   const weight = rows.map((cells, index) => {
-    const hasMainRoom = cells.some((cell) => !cell.fixed && cell.maxArea === Infinity);
+    const hasMainRoom = cells.some((cell) => !cell.fixedDepth && (cell.edgeDepth || cell.maxArea === Infinity));
     return baseDepth[index]! * (hasMainRoom ? 1 : UTILITY_ROW_WEIGHT);
   });
 
@@ -130,6 +164,20 @@ export function fillPlotSpace(
       }
     }
     if (!newlyFrozen) break;
+  }
+
+  // A thin strip left along the back of the plot is dead space: close it by deepening the last
+  // row, taking with it every room that already reaches the back of that row (pinned depths stay).
+  const last = rows.length - 1;
+  const strip = round2(plot.height - depth.reduce((sum, d) => sum + d, 0));
+  if (strip > 0 && strip <= BACK_SNAP) {
+    const rowDepth = depth[last]!;
+    const movable = rows[last]!.filter((cell) => !cell.fixedDepth && cell.height >= rowDepth - 0.011);
+    if (movable.length > 0) {
+      const snapped = round2(rowDepth + strip);
+      for (const cell of movable) cell.height = snapped;
+      depth[last] = snapped;
+    }
   }
 
   // Lay the stretched rows back out: rooms flush left to right, rows flush front to back.
