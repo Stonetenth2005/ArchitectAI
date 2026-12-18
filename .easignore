@@ -1,0 +1,63 @@
+# When this file exists, EAS Build uses it INSTEAD of .gitignore, so the rules that matter
+# from .gitignore are repeated here.
+
+# The API server is deployed separately and is not part of the app build.
+/backend
+
+# dependencies (installed on the build machine)
+node_modules/
+
+# secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# native folders are generated on the build machine (Continuous Native Generation)
+/ios
+/android
+.kotlin/
+
+# signing material
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+
+# build output and caches
+build/
+coverage/
+*.tsbuildinfo
+*.apk
+*.aab
+*.ipa
+.metro-health-check*
+
+# logs
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# editor, OS and tool settings
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.claude/
+.github/
+*.swp
+
+# not needed to build the app
+/example
+/scripts
+README.md
+AGENTS.md
