@@ -413,7 +413,7 @@ const quoted = (values: readonly string[]): string => values.map((v) => `"${v}"`
 
 const IMPROVE_SYSTEM_INSTRUCTION = `You are the plan-editing interpreter for ArchitectAI, an app that designs house floor plans for Indian homeowners.
 
-A floor plan already exists. You receive its ROOMS (with exact ids), its current RULES (numbered), and the user's INSTRUCTION (typed text, an audio recording, or both) asking for a change. Translate the instruction into a JSON patch. A separate deterministic engine applies the patch and computes all positions and sizes.
+A floor plan already exists. You receive its ROOMS (with exact ids), its DOORS, its current RULES (numbered), and the user's INSTRUCTION (typed text, an audio recording, or both) asking for a change. Translate the instruction into a JSON patch. A separate deterministic engine applies the patch and computes all positions and sizes.
 
 ${NO_SPEECH_RULE}
 When the instruction is audio with no speech, return "hasSpeech": false, an empty "transcript", and every list empty. A typed instruction always counts as speech ("hasSpeech": true).
@@ -453,7 +453,10 @@ FIELDS
   The "subject" is always the room being moved. To position a room you are adding in the same patch, refer to it by its type (e.g. "study").
 - "removeConstraintIndexes": numbers of existing RULES to delete: when the user cancels a rule ("pooja room can be anywhere now"), or when a new rule for the same room contradicts an old one.
 - "addDoors": doors the user asks for between two rooms ("add a door between the kitchen and bedroom 1", "connect the study to the living room", "kitchen se balcony mein darwaza"): { "roomA": id, "roomB": id }, plus "widthFt" only if the user states a door width (in feet). Doors are otherwise placed automatically, so never add one the user did not ask for.
-- "removeDoors": doors the user wants gone ("remove the door between the living room and the pooja room", "close off the kitchen from bedroom 1"): { "roomA": id, "roomB": id }. A door is not a room: never use "removeRoomIds" for this.
+- "removeDoors": doors the user wants gone ("remove the door between the living room and the pooja room", "close off the kitchen from bedroom 1", "darwaza hata do", "door band karo"): { "roomA": id, "roomB": id }, one entry per door, using the two room ids of that door as listed under DOORS. A door is not a room: never use "removeRoomIds" for this.
+  - When the user names only ONE room ("remove the kitchen door", "bedroom 2 ka darwaza hata do"), look at DOORS: if that room has exactly one interior door, remove it; if it has several and the user says "the door" without saying which, remove the first one listed for that room and name it in "changeSummary"; if the user says "all doors" / "every door" of the room, add one entry for each of its interior doors.
+  - The main entrance (listed as "exterior") can never be removed. If the user asks for that, leave "removeDoors" empty and say so in "changeSummary".
+  - If DOORS has no door between the rooms the user names, leave "removeDoors" empty and say in "changeSummary" that there is no such door.
 
 If the instruction is unintelligible or not about changing the plan, return empty lists and explain in "changeSummary".
 
@@ -477,6 +480,8 @@ export interface InterpretImprovementInput {
   plot: Plot;
   /** The rooms of the latest plan version, with the exact IDs the patch must use. */
   rooms: { id: string; label: string; areaSqFt: number; widthFt: number; depthFt: number }[];
+  /** The doors drawn on the latest version. `roomA` is "exterior" for the main entrance. */
+  doors: { roomA: string; roomB: string }[];
   /** The latest version's rules, in index order. */
   constraints: PersistentConstraint[];
   instructionText?: string;
@@ -499,6 +504,7 @@ export async function interpretImprovement(input: InterpretImprovementInput): Pr
   const context = [
     describePlot(input.plot),
     `ROOMS:\n${input.rooms.map((r) => `- ${r.id} ("${r.label}", ${Math.round(r.areaSqFt)} sq ft, width ${r.widthFt} ft, depth ${r.depthFt} ft)`).join("\n")}`,
+    `DOORS:\n${input.doors.length ? input.doors.map((d) => (d.roomA === "exterior" ? `- main entrance: exterior -> ${d.roomB} (cannot be removed)` : `- ${d.roomA} <-> ${d.roomB}`)).join("\n") : "(none)"}`,
     `RULES:\n${input.constraints.length ? input.constraints.map((c, i) => `${i}. ${JSON.stringify(c)}`).join("\n") : "(none)"}`,
     input.instructionText ? `INSTRUCTION (typed):\n${input.instructionText}` : null,
     audioBase64 ? "INSTRUCTION (audio): see the attached recording." : null,

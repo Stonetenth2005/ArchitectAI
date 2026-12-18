@@ -175,7 +175,12 @@ const pairKey = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|$
  * 5. Doors the user asked for are added.
  * 6. A room still without a door is connected to the neighbour it shares the most wall with, and
  *    any part of the house that cannot yet be reached from the entrance is joined to the part
- *    that can, so no room is sealed off.
+ *    that can, so no room is sealed off by the engine itself.
+ *
+ * A door the user removed is never put back by any of these steps, not even when it was the only
+ * way into a room: the room is reached through another wall if one can hold a door, and is
+ * otherwise left without a way in, with a note saying so. Only the user adding it again brings
+ * it back.
  *
  * Doors are centred on the wall the two rooms share and swing into `roomB`, the smaller or more
  * private room. Walls are matched within 0.05 ft; a shared stretch under 2.5 ft cannot hold a door.
@@ -215,6 +220,20 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
   };
 
   const removed = new Set((options.removeDoors ?? []).map((pair) => pairKey(pair.roomA, pair.roomB)));
+  /** Rooms that lost a door they could otherwise have had, each with the rooms on the other side. */
+  const closedOff = new Map<string, PlacedRoom[]>();
+  for (const pair of options.removeDoors ?? []) {
+    const a = byId.get(pair.roomA);
+    const b = byId.get(pair.roomB);
+    if (!a || !b || !walls.has(pairKey(a.id, b.id))) continue;
+    closedOff.set(a.id, [...(closedOff.get(a.id) ?? []), b]);
+    closedOff.set(b.id, [...(closedOff.get(b.id) ?? []), a]);
+  }
+  /** Says so when a door had to be put on another wall to keep a room the user closed off in use. */
+  const noteReplacement = (from: PlacedRoom, to: PlacedRoom): void => {
+    const lost = closedOff.get(to.id);
+    if (lost) notes.push(`${to.label} is now entered from ${from.label}, so it can still be reached without its door to ${lost.map((room) => room.label).join(" and ")}.`);
+  };
   const interior = new Map<string, Door>();
   const doorCount = new Map<string, number>([[entrance.id, 1]]);
 
@@ -240,10 +259,10 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
     return true;
   };
 
-  /** Neighbours of `room` (sharing a door-sized wall), best candidate to enter it from first. */
-  const neighbours = (room: PlacedRoom, allowRemoved = false): PlacedRoom[] =>
+  /** Neighbours of `room` a door may be put to (a door-sized shared wall, not removed by the user), best first. */
+  const neighbours = (room: PlacedRoom): PlacedRoom[] =>
     usable
-      .filter((other) => other.id !== room.id && wallBetween(room, other) && (allowRemoved || !removed.has(pairKey(room.id, other.id))))
+      .filter((other) => other.id !== room.id && wallBetween(room, other) && !removed.has(pairKey(room.id, other.id)))
       .sort(
         (a, b) =>
           // Not through a bathroom, pooja room or store when there is any other way...
@@ -300,7 +319,7 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
   for (const room of usable) {
     if ((doorCount.get(room.id) ?? 0) > 0) continue;
     const neighbour = neighbours(room)[0];
-    if (neighbour) connect(neighbour, room);
+    if (neighbour && connect(neighbour, room)) noteReplacement(neighbour, room);
   }
 
   // Finally make sure every room can actually be reached from the entrance.
@@ -319,44 +338,46 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
     }
     return seen;
   };
-  // First without the doors the user removed; then, rather than seal a room off, with them.
-  for (const allowRemoved of [false, true]) {
-    for (;;) {
-      const seen = reachable();
-      // The best doorway from the reachable part of the house into the rest of it: not into an
-      // attached room, not through a bathroom, pooja room or store, and on the longest wall.
-      let best: { from: PlacedRoom; to: PlacedRoom; cost: number[] } | undefined;
-      for (const to of usable) {
-        if (seen.has(to.id)) continue;
-        for (const from of neighbours(to, allowRemoved)) {
-          if (!seen.has(from.id) || interior.has(pairKey(from.id, to.id))) continue;
-          const cost = [
-            Number(attached.has(to.id)),
-            Number(isSmallRoom(to)) + Number(isSmallRoom(from)),
-            -lengthOf(wallBetween(from, to)!),
-            order.get(to.id)!,
-            order.get(from.id)!,
-          ];
-          if (!best || comesBefore(cost, best.cost)) best = { from, to, cost };
-        }
+  // Never through a wall whose door the user removed: that door stays gone.
+  for (;;) {
+    const seen = reachable();
+    // The best doorway from the reachable part of the house into the rest of it: not into an
+    // attached room, not through a bathroom, pooja room or store, and on the longest wall.
+    let best: { from: PlacedRoom; to: PlacedRoom; cost: number[] } | undefined;
+    for (const to of usable) {
+      if (seen.has(to.id)) continue;
+      for (const from of neighbours(to)) {
+        if (!seen.has(from.id) || interior.has(pairKey(from.id, to.id))) continue;
+        const cost = [
+          Number(attached.has(to.id)),
+          Number(isSmallRoom(to)) + Number(isSmallRoom(from)),
+          -lengthOf(wallBetween(from, to)!),
+          order.get(to.id)!,
+          order.get(from.id)!,
+        ];
+        if (!best || comesBefore(cost, best.cost)) best = { from, to, cost };
       }
-      if (!best || !connect(best.from, best.to, undefined, allowRemoved)) break;
+    }
+    if (!best || !connect(best.from, best.to)) break;
 
-      const { from, to } = best;
-      if (removed.has(pairKey(from.id, to.id))) {
-        notes.push(`The door between ${from.label} and ${to.label} was kept, because it is the only way to reach ${to.label}.`);
-      } else if (isSmallRoom(to) || isSmallRoom(from)) {
-        const passage = isSmallRoom(to) ? to : from;
-        notes.push(`The rooms behind ${passage.label} can only be reached by walking through it; no living area or bedroom connects them directly.`);
-      }
+    const { from, to } = best;
+    noteReplacement(from, to);
+    if (isSmallRoom(to) || isSmallRoom(from)) {
+      const passage = isSmallRoom(to) ? to : from;
+      notes.push(`The rooms behind ${passage.label} can only be reached by walking through it; no living area or bedroom connects them directly.`);
     }
   }
 
   const seen = reachable();
   for (const room of usable) {
-    if (!seen.has(room.id)) {
-      notes.push(`${room.label} cannot be reached: it does not share at least ${SMALL_DOOR_WIDTH} ft of wall with a room that has a way in.`);
-    }
+    if (seen.has(room.id)) continue;
+    // Cut off by the user's own door removal: say which door would bring it back.
+    const wayBack = (closedOff.get(room.id) ?? []).find((other) => seen.has(other.id));
+    notes.push(
+      wayBack
+        ? `${room.label} now has no way in, because its door to ${wayBack.label} was removed and no other wall can hold one. Ask for a door between ${room.label} and ${wayBack.label} to put it back.`
+        : `${room.label} cannot be reached: it does not share at least ${SMALL_DOOR_WIDTH} ft of wall with a room that has a way in.`,
+    );
   }
 
   const mainWidth = round2(Math.min(MAIN_DOOR_WIDTH, entrance.width));

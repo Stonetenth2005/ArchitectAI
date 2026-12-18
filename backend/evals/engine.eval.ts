@@ -86,15 +86,18 @@ function unreachable(plan: BuiltPlan): string[] {
   return plan.rooms.filter((r) => !seen.has(r.id)).map((r) => r.id);
 }
 
-/** Every hard property a drawable plan must have. */
-function expectSound(plan: BuiltPlan): void {
+/**
+ * Every hard property a drawable plan must have. `reachable: false` skips the walk from the
+ * entrance, for plans where the user deliberately removed a room's only door.
+ */
+function expectSound(plan: BuiltPlan, options: { reachable?: boolean } = {}): void {
   expect(plan.validation.isValid, `validator rejected the plan: ${plan.validation.errors.join(" ")}`);
   expect(outOfBounds(plan).length === 0, `rooms outside the plot: ${outOfBounds(plan).join(", ")}`);
   expect(overlaps(plan).length === 0, `overlapping rooms: ${overlaps(plan).join(", ")}`);
   expect(plan.rooms.every((r) => r.width > 0 && r.height > 0), "a room has no size");
   expect(new Set(plan.rooms.map((r) => r.id)).size === plan.rooms.length, "duplicate room ids");
   expect(plan.doors.filter((d) => d.kind === "main_entrance").length === 1, "the plan does not have exactly one main entrance");
-  expect(unreachable(plan).length === 0, `rooms with no route from the entrance: ${unreachable(plan).join(", ")}`);
+  if (options.reachable ?? true) expect(unreachable(plan).length === 0, `rooms with no route from the entrance: ${unreachable(plan).join(", ")}`);
 }
 
 const byId = (plan: BuiltPlan, id: string): PlacedRoom => {
@@ -402,6 +405,56 @@ await check(SUITE_3, "a door-only change moves no room (minimum perturbation)", 
     return Math.abs(r.x - was.x) > EPS || Math.abs(r.y - was.y) > EPS || Math.abs(r.width - was.width) > EPS || Math.abs(r.height - was.height) > EPS;
   });
   expect(moved.length === 0, `rooms moved: ${moved.map((r) => r.id).join(", ")}`);
+});
+
+await check(SUITE_3, "every interior door can be removed, and none comes back", () => {
+  const interior = base.doors.filter((d) => d.kind === "interior");
+  let replaced = 0;
+  let sealed = 0;
+  for (const door of interior) {
+    const { built } = improve(BASE_PLOT, base, { removeDoors: [{ roomA: door.roomA, roomB: door.roomB }] });
+    expect(built, `removing ${door.id} changed nothing`);
+    expectSound(built, { reachable: false });
+    expect(!hasDoor(built, door.roomA, door.roomB), `${door.id} is still drawn after being removed`);
+    const cutOff = unreachable(built);
+    if (cutOff.length > 0) {
+      sealed++;
+      expect(built.validation.warnings.some((w) => /no way in|cannot be reached/i.test(w)), `${cutOff.join(", ")} cut off without a warning`);
+    } else if (built.doors.length === base.doors.length) {
+      replaced++;
+    }
+    // A later, unrelated change must not bring the door back either.
+    const later = improve(BASE_PLOT, built, { resizeRooms: [{ roomId: "living_room_1", sizePreference: "spacious" }] });
+    expect(later.built && !hasDoor(later.built, door.roomA, door.roomB), `${door.id} came back on the next change`);
+  }
+  return `${interior.length} doors removed one at a time: ${replaced} got a door on another wall, ${sealed} left a room with no way in (warned)`;
+});
+
+await check(SUITE_3, "a room can be closed off completely, and reopened by asking for a door", () => {
+  const touching = (plan: BuiltPlan) => plan.doors.filter((d) => d.kind === "interior" && (d.roomA === "kitchen_1" || d.roomB === "kitchen_1"));
+  let current = base;
+  const firstDoor = touching(base)[0];
+  expect(firstDoor, "the kitchen has no door to begin with");
+  for (let round = 0; round < 8 && touching(current).length > 0; round++) {
+    const { built } = improve(BASE_PLOT, current, { removeDoors: touching(current).map((d) => ({ roomA: d.roomA, roomB: d.roomB })) });
+    expect(built, "removing the kitchen's doors changed nothing");
+    current = built;
+  }
+  expect(touching(current).length === 0, `the kitchen still has ${touching(current).length} door(s)`);
+  expectSound(current, { reachable: false });
+  expect(current.validation.warnings.some((w) => /Kitchen 1 now has no way in/.test(w)), "no warning that the kitchen has no way in");
+  const reopened = improve(BASE_PLOT, current, { addDoors: [{ roomA: firstDoor.roomA, roomB: firstDoor.roomB }] });
+  expect(reopened.built && hasDoor(reopened.built, firstDoor.roomA, firstDoor.roomB), "asking for the door again did not bring it back");
+  // Only that one door is back: the others the user removed stay removed.
+  expectSound(reopened.built, { reachable: false });
+  expect(!unreachable(reopened.built).includes("kitchen_1"), "the kitchen is still cut off");
+});
+
+await check(SUITE_3, "the main entrance cannot be removed", () => {
+  const main = base.doors.find((d) => d.kind === "main_entrance")!;
+  const { applied, built } = improve(BASE_PLOT, base, { removeDoors: [{ roomA: main.roomA, roomB: main.roomB }] });
+  expect(!applied.changed && !built, "the plan changed");
+  expect(applied.notes.length > 0, "no explanation was given");
 });
 
 await check(SUITE_3, "a move leaves most other rooms where they were", () => {

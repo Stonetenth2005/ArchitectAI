@@ -159,6 +159,11 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
 
   const currentState: PlanState = { ...version.requirements_snapshot, constraints: version.constraints_snapshot };
 
+  // A version stored before doors existed gets them worked out now, from its own rooms.
+  const currentDoors =
+    version.layout_json.doors ??
+    generateDoors(version.layout_json.rooms, version.layout_json.plot.width, version.layout_json.plot.height, doorOptionsFor(currentState));
+
   /** The current version, untouched: used whenever the instruction changes nothing. */
   const unchanged = (changeSummary: string, noSpeech: boolean, notes: string[] = []): ImprovePlanResult => ({
     sessionId: session.id,
@@ -168,15 +173,7 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     noSpeech,
     plot: version.layout_json.plot,
     rooms: version.layout_json.rooms,
-    // A version stored before doors existed gets them worked out now, from its own rooms.
-    doors:
-      version.layout_json.doors ??
-      generateDoors(
-        version.layout_json.rooms,
-        version.layout_json.plot.width,
-        version.layout_json.plot.height,
-        doorOptionsFor(currentState),
-      ),
+    doors: currentDoors,
     constraints: currentState.constraints,
     validation: {
       ...version.validation_json,
@@ -193,6 +190,7 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
       widthFt: room.width,
       depthFt: room.height,
     })),
+    doors: currentDoors.map((door) => ({ roomA: door.roomA, roomB: door.roomB })),
     constraints: currentState.constraints,
     instructionText: input.instructionText,
     audioBase64: input.audioBase64,

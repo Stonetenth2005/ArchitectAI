@@ -192,7 +192,7 @@ flowchart TD
 | `constraints.ts` | One evaluator for `relative`, `adjacent`, `compass`, `edge` rules, shared by solver and validator |
 | `patch.ts` | Applies an LLM patch to the plan state: resolves spoken room names, replaces contradicting rules, enforces the plot lock |
 | `swap.ts` | Carries out "swap A and B" directly on the previous drawing |
-| `doors.ts` | Door placement from final room positions; guarantees every room is reachable from the entrance |
+| `doors.ts` | Door placement from final room positions. Every room is reachable from the entrance unless the user removed its only possible door; a removed door is never put back automatically |
 | `validator.ts` | Independent re-check of the finished layout |
 
 Solver penalty weights (`solver.ts`): out of bounds or overlap 1,000,000; swap undone 5,000; unmet rule 1,000 each; shrink 2,000 x fraction (500 when improving); movement 600; zone order 5; displacement 0.01.
@@ -297,13 +297,13 @@ npm run eval
 
 Soundness is checked by code in `backend/evals/engine.eval.ts` that shares nothing with the engine's own validator: bounds, pairwise overlap, unique ids, exactly one main entrance, and a walk through the door graph proving every room is reachable from the entrance.
 
-Results on commit date (2026-12-18, Node 22.13): **43 / 43 passed**.
+Results on commit date (2026-12-18, Node 22.13): **46 / 46 passed**.
 
 | Suite | Cases | Passed | What it proves |
 |---|---|---|---|
 | 1. Generation | 14 | 14 | 1BHK to 4BHK on 20x30 to 50x80 ft, metric plots, extreme aspect ratios, spoken aliases, attached bathroom door, stated minimum area, determinism, impossible programme refused |
 | 2. Improvement | 16 | 16 | Each patch kind has its intended geometric effect: move (left/behind), adjacency, edge, compass, swap, resize (preset, exact area, one axis, exact depth, fill to edge), add, remove, spoken room names, add and remove a door |
-| 3. Guardrails | 8 | 8 | Plot change refused whole; wrong plot invalid; unknown room is a no-op with a reason; contradicting rule replaced; overload refused; door-only change moves no room; 10 chained edits stay sound |
+| 3. Guardrails | 11 | 11 | Plot change refused whole; wrong plot invalid; unknown room is a no-op with a reason; contradicting rule replaced; overload refused; door-only change moves no room; every interior door can be removed and stays removed; a room can be closed off and reopened; the main entrance cannot be removed; 10 chained edits stay sound |
 | 4. Randomised sweep | 5 | 5 | 300 seeded plot/programme combinations |
 
 Measurements from the sweep and guardrail cases:
