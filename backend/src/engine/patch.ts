@@ -91,7 +91,8 @@ export interface PatchResult {
  * Applies an LLM-produced patch to the plan state. Pure and deterministic: the LLM only says
  * WHAT to change; this decides exactly how the room list and constraint list change.
  *
- * Order: remove constraints -> remove rooms -> add rooms -> resize -> add constraints / swaps.
+ * Order: remove constraints -> remove rooms -> add rooms -> resize -> add constraints / swaps ->
+ * door changes.
  *
  * The plot is not part of PlanState and no patch field can carry plot dimensions, so nothing
  * here can alter it. An instruction that asked for a plot change is refused whole: none of its
@@ -114,6 +115,8 @@ export function applyImprovementPatch(
   let changed = false;
   let rooms: RoomSpec[] = current.rooms.map((room) => ({ ...room }));
   let constraints: PersistentConstraint[] = [...current.constraints];
+  let doorAdds = [...(current.doorChanges?.add ?? [])];
+  let doorRemovals = [...(current.doorChanges?.remove ?? [])];
 
   // 1. Remove constraints by their index in the list the LLM was shown.
   const dropIndexes = new Set<number>();
@@ -139,6 +142,8 @@ export function applyImprovementPatch(
       if (room.attachedTo && removed.has(room.attachedTo)) delete room.attachedTo;
     }
     constraints = constraints.filter((c) => !roomsInConstraint(c).some((id) => removed.has(id)));
+    doorAdds = doorAdds.filter((door) => !removed.has(door.roomA) && !removed.has(door.roomB));
+    doorRemovals = doorRemovals.filter((door) => !removed.has(door.roomA) && !removed.has(door.roomB));
     changed = true;
   }
 
@@ -301,7 +306,45 @@ export function applyImprovementPatch(
     }
   }
 
-  return { state: { ...current, rooms, constraints }, notes, changed, swaps, plotLocked: false };
+  // 6. Door changes. The newest instruction about a pair of rooms replaces any earlier one. Whether
+  //    the door can actually be built is decided when the doors are placed on the new layout.
+  const samePair = (a: { roomA: string; roomB: string }, b: { roomA: string; roomB: string }): boolean =>
+    (a.roomA === b.roomA && a.roomB === b.roomB) || (a.roomA === b.roomB && a.roomB === b.roomA);
+  const resolvePair = (raw: { roomA: string; roomB: string }): { roomA: string; roomB: string } | undefined => {
+    const roomA = resolveRoomRef(raw.roomA, rooms);
+    const roomB = resolveRoomRef(raw.roomB, rooms);
+    const missing = !roomA ? raw.roomA : !roomB ? raw.roomB : undefined;
+    if (missing !== undefined) {
+      notes.push(`Could not find a room called "${missing}", so that door was not changed.`);
+      return undefined;
+    }
+    if (roomA === roomB) {
+      notes.push("A door needs two different rooms.");
+      return undefined;
+    }
+    return { roomA: roomA!, roomB: roomB! };
+  };
+  for (const raw of patch.addDoors) {
+    const pair = resolvePair(raw);
+    if (!pair) continue;
+    doorAdds = doorAdds.filter((door) => !samePair(door, pair));
+    doorRemovals = doorRemovals.filter((door) => !samePair(door, pair));
+    doorAdds.push(raw.widthFt === undefined ? pair : { ...pair, widthFt: raw.widthFt });
+    changed = true;
+  }
+  for (const raw of patch.removeDoors) {
+    const pair = resolvePair(raw);
+    if (!pair) continue;
+    doorAdds = doorAdds.filter((door) => !samePair(door, pair));
+    if (!doorRemovals.some((door) => samePair(door, pair))) doorRemovals.push(pair);
+    changed = true;
+  }
+
+  const state: PlanState = { ...current, rooms, constraints };
+  if (doorAdds.length > 0 || doorRemovals.length > 0) state.doorChanges = { add: doorAdds, remove: doorRemovals };
+  else delete state.doorChanges;
+
+  return { state, notes, changed, swaps, plotLocked: false };
 }
 
 /** Swaps room references for real IDs. Returns a note (string) when the constraint can't be used. */

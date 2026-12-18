@@ -1,5 +1,6 @@
 import type { FillToEdge, PersistentConstraint, SizePreference } from "../schemas/improvement.schema.js";
 import type { ExtractedRequirements, Plot } from "../schemas/plan.schema.js";
+import type { DoorChanges } from "./doors.js";
 
 /**
  * COORDINATE SYSTEM (all values in feet)
@@ -85,6 +86,8 @@ export interface PlanState {
   floors: number;
   facingDirection?: FacingDirection;
   generalPreferences: string[];
+  /** Doors the user added or removed by instruction. Absent until they change one. */
+  doorChanges?: DoorChanges;
 }
 
 export interface ConstraintReport {

@@ -3,10 +3,13 @@ import { pool } from "../config/db.js";
 import {
   applyImprovementPatch,
   buildPlan,
+  doorOptionsFor,
+  generateDoors,
   initialPlanState,
   PLOT_LOCKED_MESSAGE,
   plotToFeet,
   type BuiltPlan,
+  type Door,
   type PlacedRoom,
   type PlanPlot,
   type PlanState,
@@ -32,6 +35,7 @@ export interface PlanVersionResult {
   versionNumber: number;
   plot: PlanPlot;
   rooms: PlacedRoom[];
+  doors: Door[];
   constraints: PersistentConstraint[];
   validation: ValidationResult;
 }
@@ -48,7 +52,8 @@ interface VersionRow {
   version_number: number;
   requirements_snapshot: Omit<PlanState, "constraints">;
   constraints_snapshot: PersistentConstraint[];
-  layout_json: { plot: PlanPlot; rooms: PlacedRoom[] };
+  /** `doors` is absent on versions stored before doors existed. */
+  layout_json: { plot: PlanPlot; rooms: PlacedRoom[]; doors?: Door[] };
   validation_json: ValidationResult;
 }
 
@@ -82,7 +87,7 @@ async function insertVersion(
       instruction,
       JSON.stringify(requirementsSnapshot),
       JSON.stringify(constraints),
-      JSON.stringify({ plot: built.plot, rooms: built.rooms }),
+      JSON.stringify({ plot: built.plot, rooms: built.rooms, doors: built.doors }),
       JSON.stringify(built.validation),
     ],
   );
@@ -124,6 +129,7 @@ export async function generatePlan(sessionId: string, clientId: string): Promise
     versionNumber,
     plot: built.plot,
     rooms: built.rooms,
+    doors: built.doors,
     constraints: built.state.constraints,
     validation: built.validation,
   };
@@ -162,6 +168,15 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     noSpeech,
     plot: version.layout_json.plot,
     rooms: version.layout_json.rooms,
+    // A version stored before doors existed gets them worked out now, from its own rooms.
+    doors:
+      version.layout_json.doors ??
+      generateDoors(
+        version.layout_json.rooms,
+        version.layout_json.plot.width,
+        version.layout_json.plot.height,
+        doorOptionsFor(currentState),
+      ),
     constraints: currentState.constraints,
     validation: {
       ...version.validation_json,
@@ -244,6 +259,7 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     noSpeech: false,
     plot: built.plot,
     rooms: built.rooms,
+    doors: built.doors,
     constraints: built.state.constraints,
     validation: built.validation,
   };

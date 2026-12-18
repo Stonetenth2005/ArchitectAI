@@ -1,5 +1,6 @@
 import type { Plot } from "../schemas/plan.schema.js";
 import { DEFAULT_FACING } from "./constraints.js";
+import { planDoors, type Door, type DoorOptions } from "./doors.js";
 import { plotToFeet, sizeRooms } from "./sizing.js";
 import { solveLayout } from "./solver.js";
 import { applySwaps } from "./swap.js";
@@ -9,6 +10,8 @@ import { validateLayout } from "./validator.js";
 export interface BuiltPlan {
   plot: PlanPlot;
   rooms: PlacedRoom[];
+  /** Door openings for `rooms`: one main entrance plus the interior doors. */
+  doors: Door[];
   /**
    * The state the plan was built from: `rooms` re-ordered to the packing order the solver chose,
    * and without any rule a swap made impossible.
@@ -111,15 +114,30 @@ export function buildPlan(plot: Plot, initialState: PlanState, options: BuildOpt
   } else if (solved.scale < 1 && shrinkIsVisible(sized.rooms, solved.rooms, validation.utilizationPercent)) {
     warnings.push(`Rooms were shrunk a further ${Math.round((1 - solved.scale) * 100)}% per side to fit the plot.`);
   }
+
+  // Doors are derived from the final room positions, so they are always in step with the walls.
+  const doorPlan = planDoors(solved.rooms, plotFt.width, plotFt.height, doorOptionsFor(state));
+  warnings.push(...doorPlan.notes);
+
   validation = { ...validation, warnings: [...warnings, ...validation.warnings] };
 
   const byId = new Map(state.rooms.map((room) => [room.id, room]));
   return {
     plot: { ...plotFt, unit: "ft", input: plot },
     rooms: solved.rooms,
+    doors: doorPlan.doors,
     state: { ...state, rooms: solved.order.map((id) => byId.get(id)!) },
     validation,
   };
+}
+
+/** What the door generator needs to know from the plan state: attachments and the user's door changes. */
+export function doorOptionsFor(state: PlanState): DoorOptions {
+  const attachedTo: Record<string, string> = {};
+  for (const room of state.rooms) {
+    if (room.attachedTo) attachedTo[room.id] = room.attachedTo;
+  }
+  return { attachedTo, addDoors: state.doorChanges?.add, removeDoors: state.doorChanges?.remove };
 }
 
 /**
@@ -134,6 +152,8 @@ function shrinkIsVisible(requested: readonly SizedRoom[], placed: readonly Place
 }
 
 export { applyImprovementPatch, PLOT_LOCKED_MESSAGE } from "./patch.js";
+export { generateDoors, planDoors } from "./doors.js";
+export type { Door, DoorChanges, DoorOptions, DoorPair, DoorRequest } from "./doors.js";
 export { plotToFeet } from "./sizing.js";
 export { initialPlanState } from "./sizing.js";
 export type * from "./types.js";

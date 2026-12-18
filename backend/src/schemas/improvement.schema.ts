@@ -64,6 +64,11 @@ export const planImprovementPatchSchema = z.object({
     .default([]),
   addConstraints: z.array(spatialConstraintSchema).default([]),
   removeConstraintIndexes: z.array(z.number().int().min(0)).default([]),
+  // Door tweaks. Doors are otherwise placed automatically; these are kept for every later version.
+  addDoors: z
+    .array(z.object({ roomA: roomRef, roomB: roomRef, widthFt: z.number().positive().max(12).optional() }))
+    .default([]),
+  removeDoors: z.array(z.object({ roomA: roomRef, roomB: roomRef })).default([]),
   /**
    * True when the user asked to change the plot itself (bigger, extended, different dimensions).
    * The plot is fixed for the life of a session, so such an instruction is refused as a whole.

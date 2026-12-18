@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import type { ZodError } from "zod";
 import { generatePlanSchema, improvePlanSchema } from "../schemas/improvement.schema.js";
 import { clarifyPlanSchema, extractFromAudioSchema, sessionIdParamSchema } from "../schemas/plan.schema.js";
-import { GeminiExtractionError, NoSpeechError } from "../services/gemini.service.js";
+import { GEMINI_ERROR_RESPONSES, GeminiExtractionError, NoSpeechError } from "../services/gemini.service.js";
 import {
   clarifySession,
   getSession,
@@ -15,6 +15,7 @@ import { generatePlan, improvePlan, PlanStateError } from "../services/planner.s
 function sendValidationError(res: Response, error: ZodError): void {
   res.status(400).json({
     success: false,
+    source: "request",
     message: "Validation failed",
     errors: error.issues.map((issue) => ({
       field: issue.path.join("."),
@@ -23,31 +24,32 @@ function sendValidationError(res: Response, error: ZodError): void {
   });
 }
 
-/** Maps known failures to 400 / 404 / 409 / 422 / 502 / 504; anything else goes to the central error handler. */
-function handleServiceError(err: unknown, res: Response, next: NextFunction, message: string): void {
+/**
+ * Maps known failures to 400 / 404 / 409 / 422 / 429 / 502 / 503 / 504; anything else goes to the
+ * central error handler.
+ *
+ * Every error response says where the problem lies, in `source`:
+ * - "gemini": the AI service failed (with `code` naming how);
+ * - "request": something about what was sent (no speech, unknown session, a change that cannot be made);
+ * - "app": this server itself failed (set by the central error handler).
+ */
+function handleServiceError(err: unknown, res: Response, next: NextFunction): void {
   if (err instanceof NoSpeechError) {
-    res.status(400).json({ success: false, message: err.message, code: "NO_SPEECH" });
+    res.status(400).json({ success: false, source: "request", message: err.message, code: "NO_SPEECH" });
     return;
   }
   if (err instanceof SessionNotFoundError) {
-    res.status(404).json({ success: false, message: "Session not found" });
+    res.status(404).json({ success: false, source: "request", message: "This plan could not be found on the server." });
     return;
   }
   if (err instanceof PlanStateError) {
-    res.status(err.status).json({ success: false, message: err.message });
+    res.status(err.status).json({ success: false, source: "request", message: err.message });
     return;
   }
   if (err instanceof GeminiExtractionError) {
     console.error(`[${err.code}] ${err.message}`, err.details ?? err.cause ?? "");
-    if (err.code === "GEMINI_TIMEOUT") {
-      res.status(504).json({
-        success: false,
-        message: "Gemini took too long to respond. Please try again.",
-        code: err.code,
-      });
-      return;
-    }
-    res.status(502).json({ success: false, message, code: err.code });
+    const { status, message } = GEMINI_ERROR_RESPONSES[err.code];
+    res.status(status).json({ success: false, source: "gemini", message, code: err.code });
     return;
   }
   next(err);
@@ -69,7 +71,7 @@ export async function extractFromAudio(req: Request, res: Response, next: NextFu
       data,
     });
   } catch (err) {
-    handleServiceError(err, res, next, "Could not extract requirements from the audio. Please try again.");
+    handleServiceError(err, res, next);
   }
 }
 
@@ -89,7 +91,7 @@ export async function clarify(req: Request, res: Response, next: NextFunction): 
       data,
     });
   } catch (err) {
-    handleServiceError(err, res, next, "Could not update the requirements. Please try again.");
+    handleServiceError(err, res, next);
   }
 }
 
@@ -108,7 +110,7 @@ export async function getSessionById(req: Request, res: Response, next: NextFunc
       data,
     });
   } catch (err) {
-    handleServiceError(err, res, next, "Could not load the session.");
+    handleServiceError(err, res, next);
   }
 }
 
@@ -140,7 +142,7 @@ export async function generate(req: Request, res: Response, next: NextFunction):
       data,
     });
   } catch (err) {
-    handleServiceError(err, res, next, "Could not generate the plan.");
+    handleServiceError(err, res, next);
   }
 }
 
@@ -163,6 +165,6 @@ export async function improve(req: Request, res: Response, next: NextFunction): 
       data,
     });
   } catch (err) {
-    handleServiceError(err, res, next, "Could not understand the change request. Please try again.");
+    handleServiceError(err, res, next);
   }
 }

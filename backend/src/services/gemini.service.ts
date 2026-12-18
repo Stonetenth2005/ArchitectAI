@@ -23,6 +23,11 @@ export type GeminiExtractionErrorCode =
   | "GEMINI_REQUEST_FAILED"
   | "GEMINI_TIMEOUT"
   | "GEMINI_EMPTY_RESPONSE"
+  | "GEMINI_BUSY"
+  | "GEMINI_RATE_LIMITED"
+  | "GEMINI_AUTH"
+  | "GEMINI_MODEL_NOT_FOUND"
+  | "GEMINI_UNREACHABLE"
   | "GEMINI_MALFORMED_JSON"
   | "GEMINI_SCHEMA_MISMATCH";
 
@@ -38,6 +43,55 @@ export class GeminiExtractionError extends Error {
     this.details = options?.details;
   }
 }
+
+/**
+ * What to tell the user for each Gemini failure, and the HTTP status to answer with. Every one
+ * of these is a problem on the AI service's side (or with how this server is set up to use it),
+ * not with what the user said or typed.
+ */
+export const GEMINI_ERROR_RESPONSES: Record<GeminiExtractionErrorCode, { status: number; message: string }> = {
+  GEMINI_BUSY: {
+    status: 503,
+    message: "Gemini is overloaded right now. This is on Google's side, not the app. Wait a few seconds and try again.",
+  },
+  GEMINI_RATE_LIMITED: {
+    status: 429,
+    message:
+      "Gemini's usage limit was reached: too many requests in a short time, or the API key's quota is used up. Wait a minute and try again; if it keeps happening, check the key's quota in Google AI Studio.",
+  },
+  GEMINI_AUTH: {
+    status: 502,
+    message: "Gemini rejected the server's API key. Check GEMINI_API_KEY in backend/.env and restart the server.",
+  },
+  GEMINI_MODEL_NOT_FOUND: {
+    status: 502,
+    message: `Gemini does not have the model "${GEMINI_MODEL}". Check GEMINI_MODEL in backend/.env and restart the server.`,
+  },
+  GEMINI_UNREACHABLE: {
+    status: 502,
+    message: "The server could not connect to Gemini. Check the server's internet connection and try again.",
+  },
+  GEMINI_TIMEOUT: {
+    status: 504,
+    message: "Gemini took too long to answer. Try again; a shorter recording or instruction helps.",
+  },
+  GEMINI_EMPTY_RESPONSE: {
+    status: 502,
+    message: "Gemini returned an empty answer. Please try again.",
+  },
+  GEMINI_MALFORMED_JSON: {
+    status: 502,
+    message: "Gemini's answer was garbled and could not be read. Please try again.",
+  },
+  GEMINI_SCHEMA_MISMATCH: {
+    status: 502,
+    message: "Gemini's answer was not in the form the app needs. Please try again, saying it a little more simply.",
+  },
+  GEMINI_REQUEST_FAILED: {
+    status: 502,
+    message: "Gemini refused the request. Please try again.",
+  },
+};
 
 /** The recording had nothing usable in it: too small to be speech, or the model heard no speech. */
 export class NoSpeechError extends Error {
@@ -88,6 +142,7 @@ AMBIGUITIES
   - unclear placement the user hinted at but did not finish;
   - plot-size constraints (see PLOT).
 - Never ask about cosmetic details (colours, furniture, materials), and never ask something the user already answered.
+- NEVER ask about, or remark on, room sizes, dimensions or areas ("What size should the bedrooms be?", "Room sizes are not specified"). Missing room sizes are not a gap: the layout engine sizes every room automatically to suit the plot. A room without a stated size simply has no "minAreaSqFt". The only size-related question allowed is the plot-fit question described under PLOT.
 - At most 4 questions, most important first. Use an empty array when nothing critical is open.
 
 PLOT
@@ -173,6 +228,17 @@ function stripNulls(value: unknown): unknown {
 // TEMP (debugging aid): kept below the mobile app's 60 s timeout so the app sees this error, not its own.
 const GEMINI_TIMEOUT_MS = 45_000;
 
+/** Waits before the 2nd, 3rd and 4th attempt when Gemini is overloaded or rate-limited. */
+const RETRY_DELAYS_MS = [1_000, 2_500, 5_000] as const;
+
+const statusOf = (err: unknown): number | undefined =>
+  typeof err === "object" && err !== null && typeof (err as { status?: unknown }).status === "number"
+    ? (err as { status: number }).status
+    : undefined;
+
+/** Overloaded (503), rate-limited (429) or a passing server fault (500): worth trying again. */
+const isTransient = (err: unknown): boolean => [429, 500, 503].includes(statusOf(err) ?? 0);
+
 type PromptPart = { text: string } | { inlineData: { mimeType: string; data: string } };
 
 /** Calls Gemini in JSON mode and returns output that has passed the given Zod schema. */
@@ -182,30 +248,55 @@ async function generateJson<S extends z.ZodType>(
   schema: S,
 ): Promise<z.output<S>> {
   let text: string | undefined;
+  // One deadline for the whole call, retries included.
   const timeoutSignal = AbortSignal.timeout(GEMINI_TIMEOUT_MS);
   const startedAt = Date.now();
-  try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [{ role: "user", parts }],
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        temperature: 0,
-        abortSignal: timeoutSignal,
-      },
-    });
-    text = response.text;
-    console.log(`[gemini] ${GEMINI_MODEL} responded in ${Date.now() - startedAt} ms`);
-  } catch (err) {
-    if (timeoutSignal.aborted) {
-      throw new GeminiExtractionError(
-        "GEMINI_TIMEOUT",
-        `Gemini did not respond within ${GEMINI_TIMEOUT_MS / 1000} s`,
-        { cause: err },
-      );
+  for (let attempt = 0; text === undefined; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: [{ role: "user", parts }],
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          temperature: 0,
+          abortSignal: timeoutSignal,
+        },
+      });
+      text = response.text ?? "";
+      console.log(`[gemini] ${GEMINI_MODEL} responded in ${Date.now() - startedAt} ms${attempt > 0 ? ` (after ${attempt} retr${attempt === 1 ? "y" : "ies"})` : ""}`);
+    } catch (err) {
+      if (timeoutSignal.aborted) {
+        throw new GeminiExtractionError(
+          "GEMINI_TIMEOUT",
+          `Gemini did not respond within ${GEMINI_TIMEOUT_MS / 1000} s`,
+          { cause: err },
+        );
+      }
+      const status = statusOf(err);
+      if (!isTransient(err)) {
+        // Failures that retrying cannot fix, named so the user can be told what is actually wrong.
+        const invalidKey = status === 400 && /api[ _-]?key/i.test(err instanceof Error ? err.message : "");
+        if (status === 401 || status === 403 || invalidKey) {
+          throw new GeminiExtractionError("GEMINI_AUTH", `Gemini rejected the API key (HTTP ${status})`, { cause: err });
+        }
+        if (status === 404) {
+          throw new GeminiExtractionError("GEMINI_MODEL_NOT_FOUND", `Gemini has no model called "${GEMINI_MODEL}"`, { cause: err });
+        }
+        if (status === undefined) {
+          throw new GeminiExtractionError("GEMINI_UNREACHABLE", "Could not connect to Gemini", { cause: err });
+        }
+        throw new GeminiExtractionError("GEMINI_REQUEST_FAILED", `Gemini refused the request (HTTP ${status})`, { cause: err });
+      }
+      const delay = RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) {
+        throw status === 429
+          ? new GeminiExtractionError("GEMINI_RATE_LIMITED", `Gemini rate limit or quota hit on all ${attempt + 1} attempts`, { cause: err })
+          : new GeminiExtractionError("GEMINI_BUSY", `Gemini was overloaded on all ${attempt + 1} attempts (HTTP ${status})`, { cause: err });
+      }
+      console.warn(`[gemini] ${GEMINI_MODEL} is busy (HTTP ${statusOf(err)}); retrying in ${delay} ms`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
-    throw new GeminiExtractionError("GEMINI_REQUEST_FAILED", "Request to Gemini failed", { cause: err });
   }
 
   if (!text?.trim()) {
@@ -235,12 +326,27 @@ async function generateJson<S extends z.ZodType>(
 /** What Gemini returns for requirements: the public shape plus its own "did I hear anyone?" flag. */
 const requirementsOutputSchema = extractedRequirementsSchema.extend({ hasSpeech: z.boolean().default(true) });
 
+/**
+ * True for a clarifying question about how big rooms should be. Room sizes are worked out by the
+ * layout engine, so such a question is dropped even if the model asks it despite the prompt.
+ * Questions about the PLOT being too small for the request are kept.
+ */
+export function asksForRoomSize(question: string): boolean {
+  if (/\bplot\b/i.test(question)) return false;
+  // "area" on its own is a size; "living area", "wash area" and the like are places.
+  const areaAsSize = /(?<!\b(?:living|dining|sitting|wash|utility|service|parking|play|study|work|open|common|storage|pooja|kitchen|entrance)\s)\bareas?\b/i;
+  return (
+    areaAsSize.test(question) ||
+    /\b(sizes?|sized|dimensions?|measurements?|footage|square (feet|foot|met(er|re)s?)|sq\.? ?(ft|feet|m)|how (big|large|small|wide|long|deep)|length and (breadth|width)|width and (depth|length))\b/i.test(question)
+  );
+}
+
 async function generateRequirements(
   systemInstruction: string,
   parts: PromptPart[],
 ): Promise<{ requirements: ExtractedRequirements; hasSpeech: boolean }> {
   const { hasSpeech, ...requirements } = await generateJson(systemInstruction, parts, requirementsOutputSchema);
-  return { requirements, hasSpeech };
+  return { requirements: { ...requirements, ambiguities: requirements.ambiguities.filter((q) => !asksForRoomSize(q)) }, hasSpeech };
 }
 
 /** @throws NoSpeechError when the recording is too small to be speech or the model hears none. */
@@ -346,6 +452,8 @@ FIELDS
   - { "type": "swap", "roomA": id, "roomB": id }  -> "swap X and Y", "exchange X with Y"
   The "subject" is always the room being moved. To position a room you are adding in the same patch, refer to it by its type (e.g. "study").
 - "removeConstraintIndexes": numbers of existing RULES to delete: when the user cancels a rule ("pooja room can be anywhere now"), or when a new rule for the same room contradicts an old one.
+- "addDoors": doors the user asks for between two rooms ("add a door between the kitchen and bedroom 1", "connect the study to the living room", "kitchen se balcony mein darwaza"): { "roomA": id, "roomB": id }, plus "widthFt" only if the user states a door width (in feet). Doors are otherwise placed automatically, so never add one the user did not ask for.
+- "removeDoors": doors the user wants gone ("remove the door between the living room and the pooja room", "close off the kitchen from bedroom 1"): { "roomA": id, "roomB": id }. A door is not a room: never use "removeRoomIds" for this.
 
 If the instruction is unintelligible or not about changing the plan, return empty lists and explain in "changeSummary".
 
@@ -360,6 +468,8 @@ Return a single JSON object, no markdown, with exactly this shape. Omit optional
   "resizeRooms": [{ "roomId": string, "sizePreference"?: ${quoted(SIZE_PREFERENCES)}, "targetAreaSqFt"?: number, "targetWidthFt"?: number, "targetDepthFt"?: number, "widthDeltaFt"?: number, "depthDeltaFt"?: number, "fillToEdge"?: ${quoted(FILL_TO_EDGE_AXES)} }],
   "addConstraints": [ ...constraint objects as above ],
   "removeConstraintIndexes": integer[],
+  "addDoors": [{ "roomA": string, "roomB": string, "widthFt"?: number }],
+  "removeDoors": [{ "roomA": string, "roomB": string }],
   "plotChangeRequested": boolean
 }`;
 

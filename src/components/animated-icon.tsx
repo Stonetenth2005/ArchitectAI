@@ -33,7 +33,7 @@ export function AnimatedSplashOverlay() {
     },
   });
 
-  const image = <Image style={styles.image} source={require('@/assets/images/expo-logo.png')} />;
+  const image = <Image style={styles.splashLogo} source={require('@/assets/images/logo.png')} contentFit="contain" />;
 
   return animate ? (
     <Animated.View
@@ -131,6 +131,11 @@ const styles = StyleSheet.create({
     width: 76,
     height: 71,
   },
+  // Same size as the native splash image, so the hand-over to this overlay is seamless.
+  splashLogo: {
+    width: 120,
+    height: 120,
+  },
   background: {
     borderRadius: 40,
     experimental_backgroundImage: `linear-gradient(180deg, #3C9FFE, #0274DF)`,
@@ -140,7 +145,7 @@ const styles = StyleSheet.create({
   },
   splashOverlay: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: '#208AEF',
+    backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 1000,

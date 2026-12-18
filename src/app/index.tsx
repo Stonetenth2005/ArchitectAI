@@ -1,23 +1,29 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Image } from 'expo-image';
+import { Bookmark } from 'lucide-react-native';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
+import { Alert, Keyboard, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { Backdrop } from '@/components/plan/Art';
 import { ClarifyCard } from '@/components/plan/ClarifyCard';
+import { GeneratingOverlay, type LoadingKind } from '@/components/plan/GeneratingOverlay';
 import { usePlanPalette } from '@/components/plan/palette';
-import { PlanView } from '@/components/plan/PlanView';
+import { ImproveBar, PlanView } from '@/components/plan/PlanView';
 import { PlotSetupCard } from '@/components/plan/PlotSetupCard';
 import { SavedPlansSheet } from '@/components/plan/SavedPlansSheet';
-import { Busy, Button, Message, RecordingStatus } from '@/components/plan/ui';
+import { Busy, Message, PressableScale } from '@/components/plan/ui';
 import { BottomTabInset, MaxContentWidth } from '@/constants/theme';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import {
-  ApiError,
   clarifySession,
+  describeError,
   extractFromAudio,
   generatePlan,
   getSession,
   improvePlan,
   type AudioInput,
+  type ErrorDescription,
   type ExtractedRequirements,
   type PlanVersion,
   type Plot,
@@ -31,8 +37,27 @@ type Stage = 'setup' | 'review' | 'plan';
 /** Which button owns the recording in progress. */
 type MicTarget = 'describe' | 'reply' | 'improve';
 
-const DEFAULT_LENGTH = '40';
-const DEFAULT_BREADTH = '30';
+// The plot starts empty: filling it in is the first step, and nothing else unlocks until it is done.
+const DEFAULT_LENGTH = '';
+const DEFAULT_BREADTH = '';
+
+/** The four steps, in the only order they can be done. Each needs the one before it to be complete. */
+const STEP_NAMES = ['Plot size', 'Describe your home', 'Answer the questions', 'Your floor plan'] as const;
+
+/** True while the on-screen keyboard is up (it then covers the tab bar). */
+function useKeyboardVisible(): boolean {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const ios = Platform.OS === 'ios';
+    const show = Keyboard.addListener(ios ? 'keyboardWillShow' : 'keyboardDidShow', () => setVisible(true));
+    const hide = Keyboard.addListener(ios ? 'keyboardWillHide' : 'keyboardDidHide', () => setVisible(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+  return visible;
+}
 
 const START_OVER_TITLE = 'Start over?';
 const START_OVER_MESSAGE =
@@ -41,6 +66,8 @@ const START_OVER_MESSAGE =
 export default function HomeScreen() {
   const c = usePlanPalette();
   const mic = useVoiceRecorder();
+  const keyboardVisible = useKeyboardVisible();
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
   const [stage, setStage] = useState<Stage>('setup');
   const [length, setLength] = useState(DEFAULT_LENGTH);
@@ -53,10 +80,16 @@ export default function HomeScreen() {
   const [plan, setPlan] = useState<PlanVersion | null>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ErrorDescription | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [micTarget, setMicTarget] = useState<MicTarget | null>(null);
   const [savedOpen, setSavedOpen] = useState(false);
+  /** Answering the open questions: in progress, or just understood (until the next answer). */
+  const [clarify, setClarify] = useState<'idle' | 'updating' | 'understood'>('idle');
+  /** The request the full-screen loading screen is covering, until its result is on screen. */
+  const [loading, setLoading] = useState<LoadingKind | null>(null);
+  /** The request behind the loading screen is done and its result is on screen: fade it out. */
+  const [loadingDone, setLoadingDone] = useState(false);
 
   // Come back to the plan that was open when the app was last closed.
   useEffect(() => {
@@ -73,6 +106,11 @@ export default function HomeScreen() {
     };
   }, []);
 
+  // Each step starts at its top.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [stage]);
+
   /** Runs one backend call with a busy label, turning failures into an inline message. */
   const run = useCallback(async (label: string, work: () => Promise<void>) => {
     setBusy(label);
@@ -81,11 +119,38 @@ export default function HomeScreen() {
     try {
       await work();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.');
+      setError(describeError(err));
     } finally {
       setBusy(null);
     }
   }, []);
+
+  /** Like `run`, behind the full-screen loading screen. */
+  const runWithLoadingScreen = useCallback(
+    (kind: LoadingKind, label: string, work: () => Promise<void>) => {
+      Keyboard.dismiss();
+      setLoadingDone(false);
+      setLoading(kind);
+      void run(label, work).finally(() => {
+        // Hold the loading screen for two more frames, so the result (or the error) is laid out
+        // and painted underneath before it starts to fade away.
+        requestAnimationFrame(() => requestAnimationFrame(() => setLoadingDone(true)));
+      });
+    },
+    [run]
+  );
+
+  const hideLoadingScreen = useCallback(() => {
+    setLoading(null);
+    setLoadingDone(false);
+  }, []);
+
+  /** A plan action was asked for with no session behind it. Should not happen; never fail silently. */
+  const reportLostSession = () =>
+    setError({
+      title: 'App problem',
+      text: 'The app has lost track of this plan’s session, so it cannot continue. Tap Start Over and describe the home again.',
+    });
 
   /** Start recording for `target`, or stop and hand the audio to `onAudio`. */
   const toggleMic = async (target: MicTarget, onAudio: (audio: AudioInput) => void) => {
@@ -110,7 +175,7 @@ export default function HomeScreen() {
   const describeHome = () => {
     const plot = parsePlot();
     if (!plot) {
-      setError('Enter the plot length and breadth as numbers greater than zero.');
+      setError({ text: 'Enter the plot width and depth first, as numbers greater than zero.' });
       return;
     }
     void toggleMic('describe', (audio) =>
@@ -125,16 +190,27 @@ export default function HomeScreen() {
   };
 
   const reply = (input: { answerText: string } | AudioInput) => {
-    if (!sessionId) return;
+    if (!sessionId) {
+      reportLostSession();
+      return;
+    }
+    // Only the questions block shows this as loading; the rest of the review stays readable.
+    Keyboard.dismiss();
+    setClarify('updating');
+    let understood = false;
     void run('Updating your requirements…', async () => {
       const turn = await clarifySession({ sessionId, ...input });
       setRequirements(turn.requirements);
-    });
+      understood = true;
+    }).finally(() => setClarify(understood ? 'understood' : 'idle'));
   };
 
   const generate = () => {
-    if (!sessionId) return;
-    void run('Drawing your floor plan…', async () => {
+    if (!sessionId) {
+      reportLostSession();
+      return;
+    }
+    runWithLoadingScreen('generate', 'Drawing your floor plan…', async () => {
       const generated = await generatePlan({ sessionId });
       setPlan(generated);
       setStage('plan');
@@ -143,8 +219,11 @@ export default function HomeScreen() {
   };
 
   const improve = (input: { instructionText: string } | AudioInput) => {
-    if (!sessionId) return;
-    void run('Updating the plan…', async () => {
+    if (!sessionId) {
+      reportLostSession();
+      return;
+    }
+    runWithLoadingScreen('improve', 'Updating the plan…', async () => {
       const result = await improvePlan({ sessionId, ...input });
       if (!result.changed) {
         setNotice(
@@ -172,6 +251,7 @@ export default function HomeScreen() {
     setSessionId(null);
     setSessionPlot(null);
     setRequirements(null);
+    setClarify('idle');
     setPlan(null);
     setBusy(null);
     setError(null);
@@ -199,6 +279,7 @@ export default function HomeScreen() {
     setSavedOpen(false);
     void mic.cancelRecording();
     setMicTarget(null);
+    setClarify('idle');
     void run('Opening plan…', async () => {
       const cached = await loadPlan(session.sessionId);
       if (cached) {
@@ -225,83 +306,154 @@ export default function HomeScreen() {
     });
   };
 
-  const shownError = mic.error ?? error;
+  const shownError: ErrorDescription | null = mic.error ? { title: 'Recording problem', text: mic.error } : error;
   const isBusy = busy !== null;
+  const plotReady = parsePlot() !== null;
+  // 0: plot size, 1: describe, 2: questions (and Generate), 3: the plan.
+  const stepIndex = stage === 'plan' ? 3 : stage === 'review' ? 2 : plotReady ? 1 : 0;
+  const showPlan = stage === 'plan' && plan !== null;
+
+  const progress = busy ? <Busy label={busy} /> : null;
+  const failure = shownError && !isBusy ? (
+    <Message kind="error" title={shownError.title}>
+      {shownError.text}
+    </Message>
+  ) : null;
+  const note = notice && !isBusy && !shownError ? <Message kind="notice">{notice}</Message> : null;
 
   return (
     <View style={[styles.screen, { backgroundColor: c.background }]}>
+      <Backdrop />
       <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
-        <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={styles.header}>
+          <View style={[styles.logo, { backgroundColor: c.surface, borderColor: c.border }]}>
+            <Image
+              source={require('@/assets/images/logo.png')}
+              style={styles.logoMark}
+              contentFit="contain"
+              accessibilityLabel="ArchitectAI logo"
+            />
+          </View>
+          <View style={styles.brand}>
+            <Text numberOfLines={1} style={[styles.wordmark, { color: c.text }]}>
+              ArchitectAI
+            </Text>
+            <Text numberOfLines={1} style={[styles.tagline, { color: c.textSecondary }]}>
+              Voice to floor plan
+            </Text>
+          </View>
+          <PressableScale
+            accessibilityRole="button"
+            disabled={isBusy || mic.isRecording}
+            onPress={() => setSavedOpen(true)}
+            hitSlop={8}
+            style={[styles.savedPill, { backgroundColor: c.surface, borderColor: c.border }]}>
+            <Bookmark size={15} color={c.text} />
+            <Text style={[styles.savedLabel, { color: c.text }]}>Saved Plans</Text>
+          </PressableScale>
+        </View>
+
+        <View
+          style={styles.steps}
+          accessibilityRole="progressbar"
+          accessibilityLabel={`Step ${stepIndex + 1} of ${STEP_NAMES.length}: ${STEP_NAMES[stepIndex]}`}>
+          {STEP_NAMES.map((name, index) => (
+            <View key={name} style={[styles.step, { backgroundColor: index <= stepIndex ? c.primary : c.border }]} />
+          ))}
+        </View>
+        <Text style={[styles.stepCaption, { color: c.textSecondary }]}>
+          Step {stepIndex + 1} of {STEP_NAMES.length} · {STEP_NAMES[stepIndex]}
+        </Text>
+
+        <KeyboardAvoidingView style={styles.flex} behavior="padding">
           <ScrollView
-            contentContainerStyle={styles.content}
+            ref={scrollRef}
+            style={styles.flex}
+            contentContainerStyle={[styles.content, !showPlan && styles.contentUnderTabs]}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}>
-            <View style={styles.header}>
-              <Text style={[styles.title, { color: c.text }]}>ArchitectAI</Text>
-              <Pressable
-                accessibilityRole="button"
-                disabled={isBusy || mic.isRecording}
-                onPress={() => setSavedOpen(true)}
-                hitSlop={10}
-                style={({ pressed }) => (pressed || isBusy || mic.isRecording) && styles.dimmed}>
-                <Text style={[styles.link, { color: c.text }]}>Saved plans</Text>
-              </Pressable>
-            </View>
+            <Animated.View key={stage} entering={FadeInDown.duration(320)} style={styles.stage}>
+              {stage === 'setup' && (
+                <>
+                  <PlotSetupCard
+                    length={length}
+                    breadth={breadth}
+                    unit={unit}
+                    onChangeLength={setLength}
+                    onChangeBreadth={setBreadth}
+                    onChangeUnit={setUnit}
+                    plotReady={plotReady}
+                    recording={mic.isRecording && micTarget === 'describe'}
+                    durationMillis={mic.durationMillis}
+                    busy={isBusy}
+                    onToggleRecording={describeHome}
+                  />
+                  {progress}
+                  {failure}
+                  {note}
+                </>
+              )}
 
-            {stage === 'setup' && (
-              <PlotSetupCard
-                length={length}
-                breadth={breadth}
-                unit={unit}
-                onChangeLength={setLength}
-                onChangeBreadth={setBreadth}
-                onChangeUnit={setUnit}
-                recording={mic.isRecording && micTarget === 'describe'}
-                busy={isBusy}
-                onToggleRecording={describeHome}
-              />
-            )}
+              {stage === 'review' && requirements && (
+                <ClarifyCard
+                  plot={sessionPlot}
+                  requirements={requirements}
+                  recording={mic.isRecording && micTarget === 'reply'}
+                  durationMillis={mic.durationMillis}
+                  micBusy={mic.isRecording && micTarget !== 'reply'}
+                  busy={isBusy}
+                  updating={clarify === 'updating'}
+                  acknowledged={clarify === 'understood'}
+                  status={
+                    <>
+                      {clarify === 'updating' ? null : progress}
+                      {failure}
+                      {note}
+                    </>
+                  }
+                  onSendReply={(answerText) => reply({ answerText })}
+                  onToggleVoiceReply={() => void toggleMic('reply', reply)}
+                  onGenerate={generate}
+                  onStartOver={confirmStartOver}
+                />
+              )}
 
-            {stage === 'review' && requirements && (
-              <ClarifyCard
-                plot={sessionPlot}
-                requirements={requirements}
-                recording={mic.isRecording && micTarget === 'reply'}
-                micBusy={mic.isRecording && micTarget !== 'reply'}
-                busy={isBusy}
-                onSendReply={(answerText) => reply({ answerText })}
-                onToggleVoiceReply={() => void toggleMic('reply', reply)}
-                onGenerate={generate}
-              />
-            )}
+              {showPlan && (
+                <PlanView
+                  plan={plan}
+                  notice={isBusy || shownError ? null : notice}
+                  locked={isBusy || mic.isRecording}
+                  onStartOver={confirmStartOver}
+                />
+              )}
+            </Animated.View>
+          </ScrollView>
 
-            {stage === 'plan' && plan && (
-              <PlanView
+          {showPlan && (
+            <Animated.View
+              entering={FadeInDown.duration(320).delay(120)}
+              style={[
+                styles.footer,
+                { backgroundColor: c.surface, borderColor: c.border, boxShadow: c.shadowCard },
+                // The keyboard covers the tab bar, so its inset is only needed while it is down.
+                { paddingBottom: keyboardVisible ? 12 : BottomTabInset + 10 },
+              ]}>
+              {progress}
+              {failure}
+              <ImproveBar
                 plan={plan}
                 recording={mic.isRecording && micTarget === 'improve'}
+                durationMillis={mic.durationMillis}
                 busy={isBusy}
                 onImproveText={(instructionText) => improve({ instructionText })}
                 onToggleVoiceImprove={() => void toggleMic('improve', improve)}
-                onStartOver={confirmStartOver}
               />
-            )}
-
-            {mic.isRecording && <RecordingStatus durationMillis={mic.durationMillis} />}
-            {busy && <Busy label={busy} />}
-            {shownError && !isBusy && <Message kind="error">{shownError}</Message>}
-            {notice && !isBusy && !shownError && <Message kind="notice">{notice}</Message>}
-
-            {stage === 'review' && (
-              <Button
-                title="Start Over"
-                variant="secondary"
-                onPress={confirmStartOver}
-                disabled={isBusy || mic.isRecording}
-              />
-            )}
-          </ScrollView>
+            </Animated.View>
+          )}
         </KeyboardAvoidingView>
       </SafeAreaView>
+
+      {loading && <GeneratingOverlay kind={loading} finishing={loadingDone} onFinished={hideLoadingScreen} />}
 
       <SavedPlansSheet visible={savedOpen} onClose={() => setSavedOpen(false)} onOpen={openSaved} />
     </View>
@@ -321,28 +473,86 @@ const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  content: {
-    gap: 14,
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: BottomTabInset + 32,
-  },
   header: {
     flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 12,
   },
-  title: {
-    fontSize: 24,
-    fontWeight: '700',
+  logo: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  logoMark: {
+    width: 24,
+    height: 24,
+  },
+  brand: {
+    flex: 1,
+    gap: 1,
+  },
+  wordmark: {
+    fontSize: 19,
+    fontWeight: '800',
     letterSpacing: -0.5,
   },
-  link: {
-    fontSize: 15,
-    fontWeight: '600',
-    textDecorationLine: 'underline',
+  tagline: {
+    fontSize: 12,
+    fontWeight: '500',
   },
-  dimmed: {
-    opacity: 0.5,
+  savedPill: {
+    height: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 16,
+    borderRadius: 22,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  savedLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  steps: {
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 20,
+    paddingBottom: 6,
+  },
+  stepCaption: {
+    paddingHorizontal: 20,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  step: {
+    flex: 1,
+    height: 3,
+    borderRadius: 2,
+  },
+  content: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 20,
+  },
+  contentUnderTabs: {
+    paddingBottom: BottomTabInset + 32,
+  },
+  stage: {
+    gap: 16,
+  },
+  footer: {
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    borderTopLeftRadius: 32,
+    borderTopRightRadius: 32,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: 0,
   },
 });

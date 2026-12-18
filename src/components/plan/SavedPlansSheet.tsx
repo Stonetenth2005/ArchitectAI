@@ -1,10 +1,12 @@
+import { ChevronRight, FolderOpen, LayoutGrid, X } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { usePlanPalette } from '@/components/plan/palette';
-import { Body, Button, Heading, Message } from '@/components/plan/ui';
-import { ApiError, listSessions, type SessionSummary } from '@/services/api';
+import { Body, Button, Message, PressableScale } from '@/components/plan/ui';
+import { describeError, listSessions, type ErrorDescription, type SessionSummary } from '@/services/api';
 
 type Props = {
   visible: boolean;
@@ -29,10 +31,18 @@ export function SavedPlansSheet({ visible, onClose, onOpen }: Props) {
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <SafeAreaView style={[styles.container, { backgroundColor: c.background }]}>
         <View style={styles.header}>
-          <Heading>Saved plans</Heading>
-          <Pressable accessibilityRole="button" onPress={onClose} hitSlop={12}>
-            <Text style={[styles.close, { color: c.text }]}>Close</Text>
-          </Pressable>
+          <View style={styles.headerText}>
+            <Text style={[styles.title, { color: c.text }]}>Saved Plans</Text>
+            <Text style={[styles.subtitle, { color: c.textSecondary }]}>Plans made on this device</Text>
+          </View>
+          <PressableScale
+            accessibilityRole="button"
+            accessibilityLabel="Close"
+            onPress={onClose}
+            hitSlop={10}
+            style={[styles.close, { backgroundColor: c.surface, borderColor: c.border }]}>
+            <X size={18} color={c.text} />
+          </PressableScale>
         </View>
         {visible && <SessionList key={attempt} onOpen={onOpen} onRetry={() => setAttempt((n) => n + 1)} />}
       </SafeAreaView>
@@ -44,7 +54,7 @@ export function SavedPlansSheet({ visible, onClose, onOpen }: Props) {
 function SessionList({ onOpen, onRetry }: { onOpen: (session: SessionSummary) => void; onRetry: () => void }) {
   const c = usePlanPalette();
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ErrorDescription | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,7 +63,7 @@ function SessionList({ onOpen, onRetry }: { onOpen: (session: SessionSummary) =>
         if (!cancelled) setSessions(result);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof ApiError ? err.message : 'Could not load your saved plans.');
+        if (!cancelled) setError(describeError(err));
       });
     return () => {
       cancelled = true;
@@ -61,38 +71,58 @@ function SessionList({ onOpen, onRetry }: { onOpen: (session: SessionSummary) =>
   }, []);
 
   return (
-    <ScrollView contentContainerStyle={styles.list}>
+    <ScrollView contentContainerStyle={styles.list} showsVerticalScrollIndicator={false}>
       {error && (
         <>
-          <Message kind="error">{error}</Message>
+          <Message kind="error" title={error.title}>
+            {error.text}
+          </Message>
           <Button title="Try again" variant="secondary" onPress={onRetry} />
         </>
       )}
-      {!error && sessions === null && <ActivityIndicator color={c.text} style={styles.spinner} />}
-      {sessions?.length === 0 && <Body muted>No plans yet. Describe a home to create your first one.</Body>}
-      {sessions?.map((session) => (
-        <Pressable
-          key={session.sessionId}
-          accessibilityRole="button"
-          onPress={() => onOpen(session)}
-          style={({ pressed }) => [
-            styles.item,
-            { borderColor: c.border, backgroundColor: c.surface },
-            pressed && styles.pressed,
-          ]}>
-          <View style={styles.itemText}>
-            <Text style={[styles.itemTitle, { color: c.text }]}>
-              {session.plot ? `${session.plot.length} × ${session.plot.breadth} ${session.plot.unit}` : 'No plot'}
-              {'  ·  '}
-              {session.roomCount} room{session.roomCount === 1 ? '' : 's'}
-            </Text>
-            <Text style={[styles.itemMeta, { color: c.textSecondary }]}>{formatDate(session.updatedAt)}</Text>
+      {!error && sessions === null && <ActivityIndicator color={c.accent} style={styles.spinner} />}
+      {sessions?.length === 0 && (
+        <View style={styles.empty}>
+          <View style={[styles.emptyIcon, { backgroundColor: c.primarySoft }]}>
+            <FolderOpen size={26} color={c.accent} />
           </View>
-          <Text style={[styles.itemStatus, { color: c.textSecondary }]}>
-            {session.latestVersionNumber ? `v${session.latestVersionNumber}` : 'Draft'}
-          </Text>
-        </Pressable>
-      ))}
+          <Text style={[styles.itemTitle, { color: c.text }]}>No plans yet</Text>
+          <Body muted>Describe a home to create your first one.</Body>
+        </View>
+      )}
+      {sessions?.map((session, index) => {
+        const drawn = !!session.latestVersionNumber;
+        return (
+          <Animated.View key={session.sessionId} entering={FadeInDown.duration(260).delay(Math.min(index, 8) * 40)}>
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityHint="Opens this plan"
+              onPress={() => onOpen(session)}
+              scaleTo={0.98}
+              style={[styles.item, { borderColor: c.border, backgroundColor: c.surface, boxShadow: c.shadowCard }]}>
+              <View style={[styles.itemIcon, { backgroundColor: drawn ? c.primarySoft : c.surfaceMuted }]}>
+                <LayoutGrid size={20} color={drawn ? c.accent : c.textTertiary} />
+              </View>
+              <View style={styles.itemText}>
+                <Text style={[styles.itemTitle, { color: c.text }]}>
+                  {session.plot ? `${session.plot.breadth} × ${session.plot.length} ${session.plot.unit}` : 'No plot'}
+                </Text>
+                <Text numberOfLines={1} style={[styles.itemMeta, { color: c.textSecondary }]}>
+                  {session.roomCount} room{session.roomCount === 1 ? '' : 's'}
+                  {'  ·  '}
+                  {formatDate(session.updatedAt)}
+                </Text>
+              </View>
+              <View style={[styles.status, { backgroundColor: drawn ? c.primarySoft : c.surfaceMuted }]}>
+                <Text style={[styles.statusLabel, { color: drawn ? c.primary : c.textSecondary }]}>
+                  {drawn ? `v${session.latestVersionNumber}` : 'Draft'}
+                </Text>
+              </View>
+              <ChevronRight size={18} color={c.textTertiary} />
+            </PressableScale>
+          </Animated.View>
+        );
+      })}
     </ScrollView>
   );
 }
@@ -105,45 +135,89 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
     paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingTop: 20,
+    paddingBottom: 16,
+  },
+  headerText: {
+    flex: 1,
+    gap: 2,
+  },
+  title: {
+    fontSize: 24,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+  },
+  subtitle: {
+    fontSize: 14,
   },
   close: {
-    fontSize: 15,
-    fontWeight: '600',
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 19,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   list: {
-    gap: 10,
+    gap: 12,
     paddingHorizontal: 20,
-    paddingBottom: 32,
+    paddingTop: 4,
+    paddingBottom: 40,
   },
   spinner: {
-    marginTop: 24,
+    marginTop: 32,
+  },
+  empty: {
+    alignItems: 'center',
+    gap: 6,
+    paddingTop: 56,
+  },
+  emptyIcon: {
+    width: 64,
+    height: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+    borderRadius: 32,
   },
   item: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     padding: 14,
-    borderWidth: 1,
-    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 20,
+  },
+  itemIcon: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 14,
   },
   itemText: {
     flex: 1,
-    gap: 2,
+    gap: 3,
   },
   itemTitle: {
-    fontSize: 15,
-    fontWeight: '600',
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    fontVariant: ['tabular-nums'],
   },
   itemMeta: {
-    fontSize: 12,
-  },
-  itemStatus: {
     fontSize: 13,
-    fontWeight: '600',
   },
-  pressed: {
-    opacity: 0.6,
+  status: {
+    height: 26,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    borderRadius: 13,
+  },
+  statusLabel: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });
