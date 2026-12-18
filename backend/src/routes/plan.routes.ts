@@ -8,6 +8,7 @@ import {
   listPlans,
 } from "../controllers/plan.controller.js";
 import { requireClientId } from "../middleware/clientId.middleware.js";
+import { aiRateLimit } from "../middleware/rateLimit.middleware.js";
 
 const router = Router();
 
@@ -15,10 +16,10 @@ const router = Router();
 router.use(requireClientId);
 
 router.get("/", listPlans);
-router.post("/extract-from-audio", extractFromAudio);
-router.post("/clarify", clarify);
+router.post("/extract-from-audio", aiRateLimit, extractFromAudio);
+router.post("/clarify", aiRateLimit, clarify);
 router.post("/generate", generate);
-router.post("/improve", improve);
+router.post("/improve", aiRateLimit, improve);
 router.get("/sessions/:sessionId", getSessionById);
 
 export default router;
