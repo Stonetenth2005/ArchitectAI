@@ -172,10 +172,11 @@ const pairKey = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|$
  *    (living, dining, corridor...) it shares the most wall with; neighbouring circulation spaces
  *    open into each other.
  * 4. A kitchen opens onto any utility room or balcony beside it.
- * 5. Doors the user asked for are added.
- * 6. A room still without a door is connected to the neighbour it shares the most wall with, and
+ * 5. A room still without a door is connected to the neighbour it shares the most wall with, and
  *    any part of the house that cannot yet be reached from the entrance is joined to the part
  *    that can, so no room is sealed off by the engine itself.
+ * 6. Doors the user asked for are added on top of all of the above. Adding a door never removes
+ *    or moves another one.
  *
  * A door the user removed is never put back by any of these steps, not even when it was the only
  * way into a room: the room is reached through another wall if one can hold a door, and is
@@ -299,22 +300,6 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
     }
   }
 
-  // Doors the user asked for.
-  for (const request of options.addDoors ?? []) {
-    const a = byId.get(request.roomA);
-    const b = byId.get(request.roomB);
-    if (!a || !b) continue; // one of the rooms is no longer in the plan
-    const key = pairKey(a.id, b.id);
-    if (!walls.has(key)) {
-      notes.push(`A door between ${a.label} and ${b.label} is not possible: they do not share at least ${SMALL_DOOR_WIDTH} ft of wall.`);
-      continue;
-    }
-    const width =
-      request.widthFt === undefined ? undefined : Math.min(MAX_CUSTOM_WIDTH, Math.max(MIN_CUSTOM_WIDTH, request.widthFt));
-    if (width !== undefined) interior.delete(key); // a requested width replaces the automatic door
-    connect(a, b, width, true);
-  }
-
   // Any room still without a door: connect it to the neighbour it shares the most wall with.
   for (const room of usable) {
     if ((doorCount.get(room.id) ?? 0) > 0) continue;
@@ -366,6 +351,26 @@ export function planDoors(rooms: readonly PlacedRoom[], plotWidth: number, plotH
       const passage = isSmallRoom(to) ? to : from;
       notes.push(`The rooms behind ${passage.label} can only be reached by walking through it; no living area or bedroom connects them directly.`);
     }
+  }
+
+  // Doors the user asked for. These come last, after every automatic door is in place, so that
+  // asking for a door only ever adds one. Placed any earlier, the new door would count as the
+  // way into its two rooms and the steps above would no longer give them the door they had: the
+  // old door would vanish and the request would look like a replacement. The only door a request
+  // can change is the one between the same two rooms, when the user gives it a width.
+  for (const request of options.addDoors ?? []) {
+    const a = byId.get(request.roomA);
+    const b = byId.get(request.roomB);
+    if (!a || !b) continue; // one of the rooms is no longer in the plan
+    const key = pairKey(a.id, b.id);
+    if (!walls.has(key)) {
+      notes.push(`A door between ${a.label} and ${b.label} is not possible: they do not share at least ${SMALL_DOOR_WIDTH} ft of wall.`);
+      continue;
+    }
+    const width =
+      request.widthFt === undefined ? undefined : Math.min(MAX_CUSTOM_WIDTH, Math.max(MIN_CUSTOM_WIDTH, request.widthFt));
+    if (width !== undefined) interior.delete(key); // a requested width replaces the automatic door
+    connect(a, b, width, true);
   }
 
   const seen = reachable();

@@ -394,6 +394,61 @@ await check(SUITE_2, "door: a requested door is added, then removed", () => {
   return `${pair[0]} <-> ${pair[1]}`;
 });
 
+await check(SUITE_2, "door: adding a door keeps every door that was already there", () => {
+  const doorKey = (d: { roomA: string; roomB: string }) => [d.roomA, d.roomB].sort().join(" <-> ");
+  const wallBetween = (a: PlacedRoom, b: PlacedRoom) => {
+    const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+    const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+    if ((Math.abs(a.x + a.width - b.x) < EPS || Math.abs(b.x + b.width - a.x) < EPS) && overlapY >= 3) {
+      return { orientation: "vertical", from: Math.max(a.y, b.y), to: Math.min(a.y + a.height, b.y + b.height) };
+    }
+    if ((Math.abs(a.y + a.height - b.y) < EPS || Math.abs(b.y + b.height - a.y) < EPS) && overlapX >= 3) {
+      return { orientation: "horizontal", from: Math.max(a.x, b.x), to: Math.min(a.x + a.width, b.x + b.width) };
+    }
+    return undefined;
+  };
+  expect(base.doors.length > 1, "the base plan has no interior doors");
+
+  // Every pair of neighbours with a shared wall and no door yet, one request at a time.
+  let tried = 0;
+  for (const a of base.rooms) {
+    for (const b of base.rooms) {
+      const wall = wallBetween(a, b);
+      if (a.id >= b.id || !wall || hasDoor(base, a.id, b.id)) continue;
+      tried++;
+      const plan = improved({ addDoors: [{ roomA: a.id, roomB: b.id }] });
+      const request = `add a door ${a.id} <-> ${b.id}`;
+
+      for (const before of base.doors) {
+        const after = plan.doors.find((d) => d.id === before.id);
+        expect(after, `"${request}" removed the door ${doorKey(before)}`);
+        expect(after.x === before.x && after.y === before.y && after.width === before.width && after.orientation === before.orientation, `"${request}" moved the door ${doorKey(before)}`);
+      }
+      expect(plan.doors.length === base.doors.length + 1, `"${request}" took the plan from ${base.doors.length} doors to ${plan.doors.length}`);
+
+      const added = plan.doors.find((d) => doorKey(d) === doorKey({ roomA: a.id, roomB: b.id }));
+      expect(added, `"${request}" added no door between them`);
+      const start = added.orientation === "vertical" ? added.y : added.x;
+      expect(added.orientation === wall.orientation && start >= wall.from - EPS && start + added.width <= wall.to + EPS, `the new door (${added.orientation}, ${start} to ${round(start + added.width)}) is not on the wall ${a.id} and ${b.id} share (${wall.orientation}, ${round(wall.from)} to ${round(wall.to)})`);
+      expect(misplacedDoors(plan).length === 0, `doors off their wall: ${misplacedDoors(plan).join("; ")}`);
+    }
+  }
+  expect(tried > 0, "the base plan has no doorless shared wall to test with");
+
+  // Two requests in a row: the first requested door survives the second.
+  const pairs: [string, string][] = [];
+  for (const a of base.rooms) for (const b of base.rooms) if (a.id < b.id && wallBetween(a, b) && !hasDoor(base, a.id, b.id)) pairs.push([a.id, b.id]);
+  if (pairs.length >= 2) {
+    const first = improved({ addDoors: [{ roomA: pairs[0]![0], roomB: pairs[0]![1] }] });
+    const second = improve(BASE_PLOT, first, { addDoors: [{ roomA: pairs[1]![0], roomB: pairs[1]![1] }] }).built;
+    expect(second, "the second door changed nothing");
+    expectSound(second);
+    expect(second.doors.length === base.doors.length + 2, `two added doors took the plan from ${base.doors.length} doors to ${second.doors.length}`);
+    expect(first.doors.every((d) => second.doors.some((n) => n.id === d.id)), "the second request removed a door");
+  }
+  return `${tried} separate requests on a plan with ${base.doors.length} doors, each ending with ${base.doors.length + 1}`;
+});
+
 const SUITE_3 = "3. Guardrails: what must never happen";
 
 await check(SUITE_3, "plot change request is refused whole, even with other edits attached", () => {

@@ -460,12 +460,12 @@ npm run eval
 
 Soundness is checked by code in `backend/evals/engine.eval.ts` that shares nothing with the engine's own validator: bounds, pairwise overlap, unique ids, exactly one main entrance, and a walk through the door graph proving every room is reachable from the entrance.
 
-Results (2026-12-19, Node 22.13): **52 / 52 passed**.
+Results (2026-12-19, Node 22.13): **53 / 53 passed**.
 
 | Suite | Cases | Passed | What it proves |
 |---|---|---|---|
 | 1. Generation | 14 | 14 | 1BHK to 4BHK on 20x30 to 50x80 ft, metric plots, extreme aspect ratios, spoken aliases, attached bathroom door, stated minimum area, determinism, impossible programme refused |
-| 2. Improvement | 16 | 16 | Each patch kind has its intended geometric effect: move (left/behind), adjacency, edge, compass, swap, resize (preset, exact area, one axis, exact depth, fill to edge), add, remove, spoken room names, add and remove a door |
+| 2. Improvement | 17 | 17 | Each patch kind has its intended geometric effect: move (left/behind), adjacency, edge, compass, swap, resize (preset, exact area, one axis, exact depth, fill to edge), add, remove, spoken room names, add and remove a door, adding a door keeps every existing door |
 | 3. Guardrails | 11 | 11 | Plot change refused whole; wrong plot invalid; unknown room is a no-op with a reason; contradicting rule replaced; overload refused; door-only change moves no room; every interior door can be removed and stays removed; a room can be closed off and reopened; the main entrance cannot be removed; 10 chained edits stay sound |
 | 4. Randomised sweep | 5 | 5 | 300 seeded plot/programme combinations |
 | 5. Per-room depths | 6 | 6 | On a 40x30 ft plot with a 13.9 x 5.2 ft bathroom alone in the back row, the bedroom and kitchen beside it grow to 17.2 ft deep (100% of the plot used); doors on staggered walls sit on the stretch both rooms share; a room made deeper than its row leaves the row behind in place; a room grown forward keeps its row in later versions; no room exceeds 2.5 : 1 from filling and pinned depths never change |
