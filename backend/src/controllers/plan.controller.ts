@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import type { ZodError } from "zod";
+import { voiceQueue } from "../config/queue.js";
 import { generatePlanSchema, improvePlanSchema } from "../schemas/improvement.schema.js";
 import {
   clarifyPlanSchema,
   extractFromAudioSchema,
+  jobIdParamSchema,
   planVersionParamSchema,
   sessionIdParamSchema,
 } from "../schemas/plan.schema.js";
@@ -16,6 +19,7 @@ import {
   startSessionFromAudio,
 } from "../services/plan.service.js";
 import { generatePlan, getPlanVersion, improvePlan, PlanStateError } from "../services/planner.service.js";
+import { parseJobFailure } from "../workers/voice.worker.js";
 
 function sendValidationError(res: Response, error: ZodError): void {
   res.status(400).json({
@@ -77,6 +81,94 @@ export async function extractFromAudio(req: Request, res: Response, next: NextFu
     });
   } catch (err) {
     handleServiceError(err, res, next);
+  }
+}
+
+/** The queue's connection waits for Redis indefinitely; a request must not. */
+const QUEUE_TIMEOUT_MS = 5_000;
+
+class QueueUnavailableError extends Error {}
+
+function withQueueTimeout<T>(work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new QueueUnavailableError("Redis did not answer in time")), QUEUE_TIMEOUT_MS);
+  });
+  return Promise.race([work, timedOut]).finally(() => clearTimeout(timer));
+}
+
+function sendQueueUnavailable(res: Response): void {
+  res.status(503).json({
+    success: false,
+    source: "app",
+    code: "QUEUE_UNAVAILABLE",
+    message: "Background processing is not available on this server right now. Please try again.",
+  });
+}
+
+/** Same request as extractFromAudio, but answers at once with a job to poll instead of waiting for Gemini. */
+export async function extractFromAudioAsync(req: Request, res: Response, next: NextFunction): Promise<void> {
+  // Checked first, so a client can tell this server has no queue without sending a valid recording.
+  if (!voiceQueue) {
+    sendQueueUnavailable(res);
+    return;
+  }
+  const parsed = extractFromAudioSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    sendValidationError(res, parsed.error);
+    return;
+  }
+
+  try {
+    // A random ID rather than BullMQ's counter, so job IDs cannot be guessed.
+    const jobId = randomUUID();
+    await withQueueTimeout(voiceQueue.add("extract", { clientId: req.clientId, input: parsed.data }, { jobId }));
+    res.status(202).json({ success: true, message: "Recording queued for processing", jobId, status: "queued" });
+  } catch (err) {
+    if (err instanceof QueueUnavailableError) {
+      sendQueueUnavailable(res);
+      return;
+    }
+    next(err);
+  }
+}
+
+/** Where a voice-extraction job has got to, and its result or error once it is over. */
+export async function getJobById(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const parsed = jobIdParamSchema.safeParse(req.params);
+  if (!parsed.success) {
+    sendValidationError(res, parsed.error);
+    return;
+  }
+  if (!voiceQueue) {
+    sendQueueUnavailable(res);
+    return;
+  }
+
+  try {
+    const { jobId } = parsed.data;
+    const job = await withQueueTimeout(voiceQueue.getJob(jobId));
+    // Another client's job is reported exactly like one that does not exist (or has expired).
+    if (!job || job.data.clientId !== req.clientId) {
+      res.status(404).json({ success: false, source: "request", message: "This job could not be found. It may have expired." });
+      return;
+    }
+
+    const state = await withQueueTimeout(job.getState());
+    if (state === "completed") {
+      res.status(200).json({ success: true, jobId, status: "completed", result: job.returnvalue });
+    } else if (state === "failed") {
+      res.status(200).json({ success: true, jobId, status: "failed", error: parseJobFailure(job.failedReason) });
+    } else {
+      // Waiting, or delayed between retries: still queued as far as the caller is concerned.
+      res.status(200).json({ success: true, jobId, status: state === "active" ? "processing" : "queued" });
+    }
+  } catch (err) {
+    if (err instanceof QueueUnavailableError) {
+      sendQueueUnavailable(res);
+      return;
+    }
+    next(err);
   }
 }
 
