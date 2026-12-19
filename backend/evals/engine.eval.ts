@@ -87,6 +87,42 @@ function unreachable(plan: BuiltPlan): string[] {
 }
 
 /**
+ * Doors that are not on a wall both of their rooms actually have. Rooms in a row can have
+ * different depths, so the wall two neighbours share is only the stretch where they overlap:
+ * a door must lie on the line between them and inside both rooms' extent along it.
+ */
+function misplacedDoors(plan: BuiltPlan): string[] {
+  const rooms = new Map(plan.rooms.map((r) => [r.id, r]));
+  const bad: string[] = [];
+  for (const door of plan.doors) {
+    const along = door.orientation === "vertical" ? ("y" as const) : ("x" as const);
+    const across = along === "y" ? ("x" as const) : ("y" as const);
+    const size = (r: PlacedRoom, axis: "x" | "y") => (axis === "x" ? r.width : r.height);
+    const from = door[along];
+    const to = door[along] + door.width;
+    const sides = [door.roomA, door.roomB].filter((id) => id !== "exterior").map((id) => rooms.get(id));
+    if (door.width <= 0 || sides.some((r) => !r)) {
+      bad.push(`${door.id}: no such room or no width`);
+      continue;
+    }
+    for (const r of sides as PlacedRoom[]) {
+      const onEdge = Math.abs(door[across] - r[across]) <= 0.06 || Math.abs(door[across] - (r[across] + size(r, across))) <= 0.06;
+      const inside = from >= r[along] - EPS && to <= r[along] + size(r, along) + EPS;
+      if (!onEdge || !inside) bad.push(`${door.id} (${along} ${from} to ${round(to)}) is off the wall of ${r.id}`);
+    }
+    // The two rooms must be on opposite sides of the wall.
+    if (sides.length === 2) {
+      const [a, b] = sides as [PlacedRoom, PlacedRoom];
+      const touching = Math.abs(a[across] + size(a, across) - b[across]) <= 0.06 || Math.abs(b[across] + size(b, across) - a[across]) <= 0.06;
+      if (!touching) bad.push(`${door.id}: ${a.id} and ${b.id} do not share that wall`);
+    }
+  }
+  return bad;
+}
+
+const round = (n: number) => Math.round(n * 100) / 100;
+
+/**
  * Every hard property a drawable plan must have. `reachable: false` skips the walk from the
  * entrance, for plans where the user deliberately removed a room's only door.
  */
@@ -97,6 +133,7 @@ function expectSound(plan: BuiltPlan, options: { reachable?: boolean } = {}): vo
   expect(plan.rooms.every((r) => r.width > 0 && r.height > 0), "a room has no size");
   expect(new Set(plan.rooms.map((r) => r.id)).size === plan.rooms.length, "duplicate room ids");
   expect(plan.doors.filter((d) => d.kind === "main_entrance").length === 1, "the plan does not have exactly one main entrance");
+  expect(misplacedDoors(plan).length === 0, `doors off their wall: ${misplacedDoors(plan).join("; ")}`);
   if (options.reachable ?? true) expect(unreachable(plan).length === 0, `rooms with no route from the entrance: ${unreachable(plan).join(", ")}`);
 }
 
@@ -567,6 +604,147 @@ await check(SUITE_4, "a plan is generated in under 2 s at the 95th percentile", 
   const p95 = percentile(sweep.millis, 0.95);
   expect(p95 < 2000, `p95 is ${p95.toFixed(0)} ms`);
   return `median ${percentile(sweep.millis, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms, max ${Math.max(...sweep.millis).toFixed(0)} ms`;
+});
+
+// ---- 5. Per-room depths ---------------------------------------------------------------------
+
+const SUITE_5 = "5. Per-room depths: a row has no shared height";
+const STAGGER_PLOT = ft(40, 30);
+
+/**
+ * The reported layout on a 40 x 30 ft plot: a living room across the front, then Bedroom 1,
+ * Bedroom 2 and Kitchen 1 in a row, then Bathroom 1 (13.9 x 5.2 ft) alone in the back row, above
+ * Bedroom 1. The 26.1 x 5.2 ft strip beside the bathroom is behind Bedroom 2 and Kitchen 1.
+ * Sides are pinned the way a resize instruction pins them; the depths of Bedroom 2 and Kitchen 1
+ * are left free.
+ */
+function staggered(): BuiltPlan {
+  const initial = initialPlanState(requirements([room("living room"), room("bedroom", 2), room("kitchen"), room("bathroom")]));
+  const sizes: Record<string, { targetWidthFt?: number; targetDepthFt?: number }> = {
+    living_room_1: { targetWidthFt: 40, targetDepthFt: 12.8 },
+    bedroom_1: { targetWidthFt: 13.9, targetDepthFt: 12 },
+    bedroom_2: { targetWidthFt: 13.9 },
+    kitchen_1: { targetWidthFt: 12.2 },
+    bathroom_1: { targetWidthFt: 13.9, targetDepthFt: 5.2 },
+  };
+  const order = Object.keys(sizes);
+  const rooms = order.map((id) => {
+    const spec = initial.state.rooms.find((r) => r.id === id);
+    expect(spec, `room ${id} was not created`);
+    return { ...spec, ...sizes[id] };
+  });
+  // "Put the bathroom behind bedroom 1": the rule that leaves it alone in the back row.
+  const constraints = [{ type: "relative" as const, subject: "bathroom_1", relation: "above" as const, target: "bedroom_1" }];
+  return buildPlan(STAGGER_PLOT, { ...initial.state, rooms, constraints }, { lockedPlot: plotToFeet(STAGGER_PLOT) });
+}
+
+const near = (a: number, b: number, tolerance = 0.05) => Math.abs(a - b) <= tolerance;
+const shape = (r: PlacedRoom) => `${r.width} x ${r.height} ft at (${r.x}, ${r.y})`;
+
+await check(SUITE_5, "40x30: Bedroom 2 and Kitchen 1 grow into the strip beside Bathroom 1", () => {
+  const plan = staggered();
+  expectSound(plan);
+  const bath = byId(plan, "bathroom_1");
+  const bed1 = byId(plan, "bedroom_1");
+  const bed2 = byId(plan, "bedroom_2");
+  const kitchen = byId(plan, "kitchen_1");
+  // The set-up is the reported one: the bathroom alone at the back, above Bedroom 1.
+  expect(near(bath.width, 13.9) && near(bath.height, 5.2), `bathroom 1 is ${shape(bath)}`);
+  expect(near(bath.x, bed1.x) && near(bath.y, bed1.y + bed1.height), `bathroom 1 is not above bedroom 1: ${shape(bath)}`);
+  expect(near(bed1.height, 12), `bedroom 1 is ${shape(bed1)}`);
+  expect(near(bath.y + bath.height, 30), `bathroom 1 does not reach the back of the plot: ${shape(bath)}`);
+  // The fix: the two rooms beside it are no longer held at Bedroom 1's depth.
+  expect(near(bed2.height, 17.2), `bedroom 2 is ${shape(bed2)}, expected 17.2 ft deep`);
+  expect(near(kitchen.height, 17.2), `kitchen 1 is ${shape(kitchen)}, expected 17.2 ft deep`);
+  expect(near(bed2.y, bed1.y) && near(kitchen.y, bed1.y), "the row no longer shares a front edge");
+  expect(near(bed2.width, 13.9) && near(kitchen.width, 12.2), "a pinned width changed");
+  expect(plan.validation.utilizationPercent >= 99.5, `only ${plan.validation.utilizationPercent}% of the plot is used`);
+  return `bedroom 2 ${bed2.width} x ${bed2.height}, kitchen 1 ${kitchen.width} x ${kitchen.height}, ${plan.validation.utilizationPercent}% used`;
+});
+
+await check(SUITE_5, "40x30: doors on the staggered walls stay inside both rooms' walls", () => {
+  const plan = staggered();
+  expect(misplacedDoors(plan).length === 0, `doors off their wall: ${misplacedDoors(plan).join("; ")}`);
+  // Bedroom 2 now runs up beside the bathroom: a door between them must sit on the 5.2 ft they share.
+  const { built } = improve(STAGGER_PLOT, plan, { addDoors: [{ roomA: "bedroom_2", roomB: "bathroom_1" }] });
+  expect(built, "no plan was rebuilt");
+  expectSound(built);
+  const door = built.doors.find((d) => [d.roomA, d.roomB].includes("bedroom_2") && [d.roomA, d.roomB].includes("bathroom_1"));
+  expect(door, "the door between bedroom 2 and bathroom 1 was not added");
+  const bath = byId(built, "bathroom_1");
+  expect(door.orientation === "vertical" && door.y >= bath.y - EPS && door.y + door.width <= bath.y + bath.height + EPS, `the door spans y ${door.y} to ${door.y + door.width}, the bathroom ${bath.y} to ${bath.y + bath.height}`);
+  return `door at y ${door.y} to ${round(door.y + door.width)}, bathroom wall ${bath.y} to ${round(bath.y + bath.height)}`;
+});
+
+await check(SUITE_5, "resize: a room made deeper than its row does not push the row behind out of the plot", () => {
+  const plan = staggered();
+  const { applied, built } = improve(STAGGER_PLOT, plan, { resizeRooms: [{ roomId: "kitchen_1", targetDepthFt: 15 }] });
+  expect(applied.changed && built, `the resize was not applied (${applied.notes.join(" ")})`);
+  expectSound(built);
+  const kitchen = byId(built, "kitchen_1");
+  const bath = byId(built, "bathroom_1");
+  const bed2 = byId(built, "bedroom_2");
+  expect(near(kitchen.height, 15), `kitchen 1 is ${shape(kitchen)}, expected 15 ft deep`);
+  expect(near(bath.height, 5.2) && near(bath.y, 24.8), `bathroom 1 moved or changed: ${shape(bath)}`);
+  expect(near(bed2.height, 17.2), `bedroom 2 is ${shape(bed2)}`);
+  for (const id of ["living_room_1", "bedroom_1", "bedroom_2", "bathroom_1"]) {
+    expect(near(byId(built, id).x, byId(plan, id).x) && near(byId(built, id).y, byId(plan, id).y), `${id} moved`);
+  }
+  return `kitchen 1 ${shape(kitchen)}`;
+});
+
+await check(SUITE_5, "resize: 'fill the empty space' in depth stops at the room behind, not at the row", () => {
+  const plan = staggered();
+  const { built } = improve(STAGGER_PLOT, plan, { resizeRooms: [{ roomId: "bedroom_1", fillToEdge: "depth" }] });
+  expect(built, "no plan was rebuilt");
+  expectSound(built);
+  const bed1 = byId(built, "bedroom_1");
+  const bath = byId(built, "bathroom_1");
+  expect(bed1.y + bed1.height <= bath.y + EPS, `bedroom 1 (${shape(bed1)}) runs into bathroom 1 (${shape(bath)})`);
+  expect(near(bath.height, 5.2), `bathroom 1 is ${shape(bath)}`);
+});
+
+await check(SUITE_5, "a room grows forward into space in front of it, and later versions keep its row", () => {
+  const initial = initialPlanState(requirements([room("living room"), room("bathroom"), room("bedroom"), room("kitchen")]));
+  const sizes: Record<string, { targetWidthFt?: number; targetDepthFt?: number }> = {
+    living_room_1: { targetWidthFt: 30, targetDepthFt: 15 },
+    bathroom_1: { targetWidthFt: 10, targetDepthFt: 6 },
+    bedroom_1: { targetWidthFt: 30 },
+    kitchen_1: { targetWidthFt: 10 },
+  };
+  const rooms = Object.keys(sizes).map((id) => ({ ...initial.state.rooms.find((r) => r.id === id)!, ...sizes[id] }));
+  const plan = buildPlan(STAGGER_PLOT, { ...initial.state, rooms }, { lockedPlot: plotToFeet(STAGGER_PLOT) });
+  expectSound(plan);
+  const kitchen = byId(plan, "kitchen_1");
+  const bedroom = byId(plan, "bedroom_1");
+  expect(near(kitchen.y, 6), `kitchen 1 does not start at the back of the bathroom: ${shape(kitchen)}`);
+  expect(near(kitchen.y + kitchen.height, 30) && near(bedroom.y, 15), `kitchen ${shape(kitchen)}, bedroom ${shape(bedroom)}`);
+
+  // A change that should move nothing: the kitchen must still be read as the bedroom's row-mate.
+  const { built } = improve(STAGGER_PLOT, plan, { addDoors: [{ roomA: "bedroom_1", roomB: "kitchen_1" }] });
+  expect(built, "no plan was rebuilt");
+  expectSound(built);
+  for (const before of plan.rooms) {
+    const after = byId(built, before.id);
+    expect(near(after.x, before.x) && near(after.y, before.y) && near(after.width, before.width) && near(after.height, before.height), `${before.id} went from ${shape(before)} to ${shape(after)}`);
+  }
+  return `kitchen 1 ${shape(kitchen)}`;
+});
+
+await check(SUITE_5, "growth keeps the caps: no room is stretched skinny, and pinned depths never change", () => {
+  const worst = { ratio: 0, label: "" };
+  for (const scenario of GENERATION) {
+    const plan = generate(scenario.plot, scenario.reqs);
+    if (!plan.validation.isValid) continue;
+    for (const r of plan.rooms) {
+      const ratio = Math.max(r.width, r.height) / Math.min(r.width, r.height);
+      if (ratio > worst.ratio) Object.assign(worst, { ratio, label: `${r.label} in "${scenario.name}" (${shape(r)})` });
+    }
+  }
+  expect(worst.ratio <= 4.05, `${worst.label} is ${worst.ratio.toFixed(2)} times longer than wide`);
+  const pinned = staggered();
+  expect(near(byId(pinned, "living_room_1").height, 12.8) && near(byId(pinned, "bedroom_1").height, 12), "a pinned depth changed");
+  return `most elongated: ${worst.ratio.toFixed(2)} : 1, ${worst.label}`;
 });
 
 report("ArchitectAI engine evals (deterministic)");

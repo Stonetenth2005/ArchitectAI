@@ -127,9 +127,10 @@ function packAtScale(
   if (options.previousRow) fitFlexibleRoomsToRows(plot, rooms, sizes, options.previousRow, flexibleIds);
 
   const placed: PlacedRoom[] = [];
+  /** Parallel to `placed`: which row (0 = front) each room was put in. */
+  const rowOf: number[] = [];
   let x = 0;
-  let y = 0;
-  let shelfDepth = 0;
+  let rowNumber = 0;
   let currentRow: number | undefined;
 
   for (const [index, room] of rooms.entries()) {
@@ -140,9 +141,8 @@ function packAtScale(
     const row = options.previousRow?.get(room.id);
     if (row !== undefined) {
       if (currentRow !== undefined && row !== currentRow && x > 0) {
-        y = round2(y + shelfDepth);
+        rowNumber++;
         x = 0;
-        shelfDepth = 0;
       }
       currentRow = row;
     }
@@ -164,9 +164,8 @@ function packAtScale(
         height = reshapedHeight;
       } else {
         // Otherwise start a new shelf (row).
-        y = round2(y + shelfDepth);
+        rowNumber++;
         x = 0;
-        shelfDepth = 0;
       }
     }
 
@@ -176,26 +175,79 @@ function packAtScale(
       label: room.label,
       zone: room.zone,
       x,
-      y,
+      y: 0,
       width,
       height,
       area: round2(width * height),
     });
+    rowOf.push(rowNumber);
 
     x = round2(x + width);
-    shelfDepth = Math.max(shelfDepth, height);
   }
 
-  return { placed, depth: round2(y + shelfDepth) };
+  // Front edge of each row. A row starts behind the rooms that are actually in front of it (the
+  // ones whose x span it overlaps), not behind the deepest room of the whole previous row. Each
+  // room therefore keeps its own depth: a deep room does not push back a row that only sits
+  // behind its shallower neighbours, it simply runs up beside that row.
+  let depth = 0;
+  for (let start = 0; start < placed.length; ) {
+    let end = start;
+    while (end < placed.length && rowOf[end] === rowOf[start]) end++;
+
+    let front = 0;
+    for (let i = start; i < end; i++) {
+      const room = placed[i]!;
+      for (let j = 0; j < start; j++) {
+        const before = placed[j]!;
+        const overlapX = Math.min(room.x + room.width, before.x + before.width) - Math.max(room.x, before.x);
+        if (overlapX > FIT_TOLERANCE) front = Math.max(front, before.y + before.height);
+      }
+    }
+    front = round2(front);
+    for (let i = start; i < end; i++) {
+      placed[i]!.y = front;
+      depth = Math.max(depth, front + placed[i]!.height);
+    }
+    start = end;
+  }
+
+  return { placed, depth: round2(depth) };
+}
+
+/**
+ * Row (0 = front) of every room in a finished layout.
+ *
+ * Rooms have their own depths and may have been grown forward or back into free space, so a row
+ * cannot be recognised by a shared front or back edge. What does hold is that every room of a
+ * row overlaps every other room of that row front-to-back, and that a room of the next row
+ * starts at or behind the back of the shallowest room of the row in front. Rooms are therefore
+ * taken front to back, and a new row starts at the first room that begins at or behind the
+ * nearest back edge of the row being collected.
+ */
+export function rowIndexes(rooms: readonly PlacedRoom[]): Map<string, number> {
+  const rows = new Map<string, number>();
+  let row = -1;
+  let nearestBack = -Infinity;
+  for (const room of [...rooms].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    if (row < 0 || room.y >= nearestBack - FIT_TOLERANCE) {
+      row++;
+      nearestBack = room.y + room.height;
+    } else {
+      nearestBack = Math.min(nearestBack, room.y + room.height);
+    }
+    rows.set(room.id, row);
+  }
+  return rows;
 }
 
 /**
  * Deterministic shelf packing. Rooms are laid out in the order given, left to right in rows
- * ("shelves") starting at the front of the plot and moving back; each row is as deep as its
- * deepest room. Callers put public rooms first so they end up at the front, private rooms behind.
+ * ("shelves") starting at the front of the plot and moving back. The rooms of a row share a
+ * front edge but each keeps its own depth. Callers put public rooms first so they end up at the
+ * front, private rooms behind.
  *
- * Because every room in a row starts where the previous one ended, and every row starts where
- * the previous row's deepest room ended, rooms can never overlap.
+ * Because every room in a row starts where the previous one ended, and every row starts behind
+ * every earlier room it overlaps side to side, rooms can never overlap.
  *
  * See PackOptions for the two optional behaviours the solver uses when changing an existing plan.
  */

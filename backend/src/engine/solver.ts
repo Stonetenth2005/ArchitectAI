@@ -1,6 +1,6 @@
 import type { PersistentConstraint } from "../schemas/improvement.schema.js";
 import { evaluateConstraint, footprintOf, type ConstraintContext } from "./constraints.js";
-import { FIT_TOLERANCE, packLayout, type PackOptions } from "./layout.js";
+import { FIT_TOLERANCE, packLayout, rowIndexes, type PackOptions } from "./layout.js";
 import type { FacingDirection, PlacedRoom, PlotFt, SizedRoom, Zone } from "./types.js";
 
 // Penalty weights. Each tier outweighs everything below it.
@@ -127,13 +127,12 @@ function buildMovementModel(
  */
 export function orderFromPrevious<T extends { id: string }>(rooms: readonly T[], previousRooms: readonly PlacedRoom[]): T[] {
   const position = new Map(previousRooms.map((room) => [room.id, room]));
+  // By row, not by front edge: a room grown forward into free space starts in front of the rest
+  // of its row but still belongs where it was in it.
+  const rows = rowIndexes(previousRooms);
   const existing = rooms
     .filter((room) => position.has(room.id))
-    .sort((a, b) => {
-      const pa = position.get(a.id)!;
-      const pb = position.get(b.id)!;
-      return pa.y - pb.y || pa.x - pb.x;
-    });
+    .sort((a, b) => rows.get(a.id)! - rows.get(b.id)! || position.get(a.id)!.x - position.get(b.id)!.x);
 
   const order = [...existing];
   rooms.forEach((room, index) => {
@@ -269,11 +268,8 @@ function groupRelativePairs(rooms: readonly SizedRoom[], constraints: readonly P
 
 /** Row index (0 = front) of every previously placed room, leaving out the rooms being moved. */
 export function previousRows(previousRooms: readonly PlacedRoom[], movingIds: ReadonlySet<string>): Map<string, number> {
-  const rowStarts = [...new Set(previousRooms.map((room) => room.y))].sort((a, b) => a - b);
-  const rows = new Map<string, number>();
-  for (const room of previousRooms) {
-    if (!movingIds.has(room.id)) rows.set(room.id, rowStarts.indexOf(room.y));
-  }
+  const rows = rowIndexes(previousRooms);
+  for (const id of movingIds) rows.delete(id);
   return rows;
 }
 

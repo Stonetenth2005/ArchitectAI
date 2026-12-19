@@ -216,7 +216,7 @@ flowchart TD
   subgraph SOLVE["solver.ts: deterministic hill climb over room order"]
     direction TB
     ORDER["candidate order<br/>(move one room, or swap a pair)"] --> PACK["layout.ts<br/>shelf packing into rows, front to back,<br/>shrink steps 100% to 60%"]
-    PACK --> FILL["fill.ts<br/>stretch rows to the plot width and depth<br/>within aspect and area caps"]
+    PACK --> FILL["fill.ts<br/>stretch rows to the plot width and depth,<br/>then deepen each room into free space,<br/>within aspect and area caps"]
     FILL --> SCORE["penalty = hard violations + unmet rules<br/>+ shrink + zone order + movement from previous plan"]
     SCORE --> ORDER
   end
@@ -231,8 +231,8 @@ flowchart TD
 | Module | Responsibility |
 |---|---|
 | `sizing.ts` | Room-type table (standard area, aspect, minimum side, zone), aliases (`hall`, `mandir`, `washroom`...), unit conversion, requirement expansion (`bedroom x2` becomes `bedroom_1`, `bedroom_2`) |
-| `layout.ts` | Shelf packing. Rooms in a row start where the previous one ended, so overlap is impossible by construction |
-| `fill.ts` | Plot-fill pass. Skipped if it would cost a rule or validity |
+| `layout.ts` | Shelf packing. Rooms in a row start where the previous one ended, and a row starts behind every earlier room it overlaps side to side, so overlap is impossible by construction. Rooms in a row share a front edge but each keeps its own depth |
+| `fill.ts` | Plot-fill pass: rows are stretched to the plot, then each room is deepened on its own into the free space behind or in front of it, stopped only by the plot boundary or a room whose x span overlaps its own. Skipped if it would cost a rule or validity |
 | `solver.ts` | Searches room orders. When changing an existing plan the search is minimum-perturbation: rooms pay for leaving their previous row |
 | `constraints.ts` | One evaluator for `relative`, `adjacent`, `compass`, `edge` rules, shared by solver and validator |
 | `patch.ts` | Applies an LLM patch to the plan state: resolves spoken room names, replaces contradicting rules, enforces the plot lock |
@@ -460,7 +460,7 @@ npm run eval
 
 Soundness is checked by code in `backend/evals/engine.eval.ts` that shares nothing with the engine's own validator: bounds, pairwise overlap, unique ids, exactly one main entrance, and a walk through the door graph proving every room is reachable from the entrance.
 
-Results (2026-12-19, Node 22.13): **46 / 46 passed**.
+Results (2026-12-19, Node 22.13): **52 / 52 passed**.
 
 | Suite | Cases | Passed | What it proves |
 |---|---|---|---|
@@ -468,6 +468,7 @@ Results (2026-12-19, Node 22.13): **46 / 46 passed**.
 | 2. Improvement | 16 | 16 | Each patch kind has its intended geometric effect: move (left/behind), adjacency, edge, compass, swap, resize (preset, exact area, one axis, exact depth, fill to edge), add, remove, spoken room names, add and remove a door |
 | 3. Guardrails | 11 | 11 | Plot change refused whole; wrong plot invalid; unknown room is a no-op with a reason; contradicting rule replaced; overload refused; door-only change moves no room; every interior door can be removed and stays removed; a room can be closed off and reopened; the main entrance cannot be removed; 10 chained edits stay sound |
 | 4. Randomised sweep | 5 | 5 | 300 seeded plot/programme combinations |
+| 5. Per-room depths | 6 | 6 | On a 40x30 ft plot with a 13.9 x 5.2 ft bathroom alone in the back row, the bedroom and kitchen beside it grow to 17.2 ft deep (100% of the plot used); doors on staggered walls sit on the stretch both rooms share; a room made deeper than its row leaves the row behind in place; a room grown forward keeps its row in later versions; no room exceeds 2.5 : 1 from filling and pinned depths never change |
 
 Measurements from the sweep and guardrail cases:
 
