@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool } from "../config/db.js";
+import { cacheDel, cacheGet, cacheSet } from "../config/redis.js";
 import type {
   ClarifyPlanInput,
   ExtractedRequirements,
@@ -13,6 +14,24 @@ export class SessionNotFoundError extends Error {
     super(`Session ${sessionId} not found`);
     this.name = "SessionNotFoundError";
   }
+}
+
+/** A value that may have come from the Redis cache instead of the database. */
+export interface Cached<T> {
+  data: T;
+  cacheHit: boolean;
+}
+
+const PLANS_LIST_TTL_SECONDS = 120;
+
+const plansListKey = (clientId: string) => `plans:${clientId}`;
+
+/**
+ * Drops this client's cached saved-plans list. Call after anything that changes what the list
+ * shows: a new session, a clarified session, a new plan version, a deleted plan.
+ */
+export async function invalidatePlansList(clientId: string): Promise<void> {
+  await cacheDel(plansListKey(clientId));
 }
 
 export interface PlanTurnResult {
@@ -116,8 +135,12 @@ export async function findOwnedSession(sessionId: string, clientId: string): Pro
   return session;
 }
 
-/** This client's sessions, most recently updated first. */
-export async function listSessions(clientId: string): Promise<SessionSummary[]> {
+/** This client's sessions, most recently updated first. Cached briefly per client. */
+export async function listSessions(clientId: string): Promise<Cached<SessionSummary[]>> {
+  const key = plansListKey(clientId);
+  const cached = await cacheGet<SessionSummary[]>(key);
+  if (cached) return { data: cached, cacheHit: true };
+
   const result = await pool.query<SessionRow & { latest_version: number | null }>(
     `SELECT s.id, s.status, s.plot, s.requirements, s.ambiguities, s.created_at, s.updated_at,
             (SELECT MAX(v.version_number) FROM plan_versions v WHERE v.session_id = s.id) AS latest_version
@@ -127,7 +150,7 @@ export async function listSessions(clientId: string): Promise<SessionSummary[]> 
      LIMIT 100`,
     [clientId],
   );
-  return result.rows.map((row) => ({
+  const data = result.rows.map((row) => ({
     sessionId: row.id,
     status: row.status,
     plot: row.plot,
@@ -137,6 +160,8 @@ export async function listSessions(clientId: string): Promise<SessionSummary[]> 
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   }));
+  await cacheSet(key, data, PLANS_LIST_TTL_SECONDS);
+  return { data, cacheHit: false };
 }
 
 /** First turn: extract requirements from the recording and start a stored conversation. */
@@ -158,6 +183,7 @@ export async function startSessionFromAudio(input: ExtractFromAudioInput, client
     await insertTurn(client, id, data);
     return id;
   });
+  await invalidatePlansList(clientId);
 
   return { sessionId, data };
 }
@@ -183,6 +209,8 @@ export async function clarifySession(input: ClarifyPlanInput, clientId: string):
     );
     await insertTurn(client, session.id, data);
   });
+  // The list shows this session's room count, open questions and last-updated time.
+  await invalidatePlansList(clientId);
 
   return { sessionId: session.id, data };
 }

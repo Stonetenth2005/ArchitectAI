@@ -1,7 +1,12 @@
 import type { NextFunction, Request, Response } from "express";
 import type { ZodError } from "zod";
 import { generatePlanSchema, improvePlanSchema } from "../schemas/improvement.schema.js";
-import { clarifyPlanSchema, extractFromAudioSchema, sessionIdParamSchema } from "../schemas/plan.schema.js";
+import {
+  clarifyPlanSchema,
+  extractFromAudioSchema,
+  planVersionParamSchema,
+  sessionIdParamSchema,
+} from "../schemas/plan.schema.js";
 import { GEMINI_ERROR_RESPONSES, GeminiExtractionError, NoSpeechError } from "../services/gemini.service.js";
 import {
   clarifySession,
@@ -10,7 +15,7 @@ import {
   SessionNotFoundError,
   startSessionFromAudio,
 } from "../services/plan.service.js";
-import { generatePlan, improvePlan, PlanStateError } from "../services/planner.service.js";
+import { generatePlan, getPlanVersion, improvePlan, PlanStateError } from "../services/planner.service.js";
 
 function sendValidationError(res: Response, error: ZodError): void {
   res.status(400).json({
@@ -116,7 +121,8 @@ export async function getSessionById(req: Request, res: Response, next: NextFunc
 
 export async function listPlans(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const data = await listSessions(req.clientId);
+    const { data, cacheHit } = await listSessions(req.clientId);
+    res.setHeader("X-Cache", cacheHit ? "HIT" : "MISS");
     res.status(200).json({
       success: true,
       message: "Sessions fetched successfully",
@@ -124,6 +130,26 @@ export async function listPlans(req: Request, res: Response, next: NextFunction)
     });
   } catch (err) {
     next(err);
+  }
+}
+
+export async function getPlanVersionByNumber(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const parsed = planVersionParamSchema.safeParse(req.params);
+  if (!parsed.success) {
+    sendValidationError(res, parsed.error);
+    return;
+  }
+
+  try {
+    const { data, cacheHit } = await getPlanVersion(parsed.data.sessionId, parsed.data.version, req.clientId);
+    res.setHeader("X-Cache", cacheHit ? "HIT" : "MISS");
+    res.status(200).json({
+      success: true,
+      message: "Plan version fetched successfully",
+      data,
+    });
+  } catch (err) {
+    handleServiceError(err, res, next);
   }
 }
 

@@ -86,6 +86,10 @@ export const sessionIdParamSchema = z.object({
   sessionId: z.uuid("sessionId must be a valid UUID"),
 });
 
+export const planVersionParamSchema = sessionIdParamSchema.extend({
+  version: z.coerce.number().int().min(1, "version must be a positive whole number").max(1_000_000),
+});
+
 export type Plot = z.infer<typeof plotSchema>;
 export type ExtractFromAudioInput = z.infer<typeof extractFromAudioSchema>;
 export type ClarifyPlanInput = z.infer<typeof clarifyPlanSchema>;

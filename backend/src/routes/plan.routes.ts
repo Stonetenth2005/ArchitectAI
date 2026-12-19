@@ -3,12 +3,13 @@ import {
   clarify,
   extractFromAudio,
   generate,
+  getPlanVersionByNumber,
   getSessionById,
   improve,
   listPlans,
 } from "../controllers/plan.controller.js";
 import { requireClientId } from "../middleware/clientId.middleware.js";
-import { aiRateLimit } from "../middleware/rateLimit.middleware.js";
+import { aiRateLimit, clientAiRateLimit } from "../middleware/rateLimit.middleware.js";
 
 const router = Router();
 
@@ -16,10 +17,12 @@ const router = Router();
 router.use(requireClientId);
 
 router.get("/", listPlans);
-router.post("/extract-from-audio", aiRateLimit, extractFromAudio);
-router.post("/clarify", aiRateLimit, clarify);
-router.post("/generate", generate);
-router.post("/improve", aiRateLimit, improve);
+// aiRateLimit counts per IP in memory; clientAiRateLimit counts per client ID in Redis.
+router.post("/extract-from-audio", aiRateLimit, clientAiRateLimit, extractFromAudio);
+router.post("/clarify", aiRateLimit, clientAiRateLimit, clarify);
+router.post("/generate", clientAiRateLimit, generate);
+router.post("/improve", aiRateLimit, clientAiRateLimit, improve);
 router.get("/sessions/:sessionId", getSessionById);
+router.get("/sessions/:sessionId/versions/:version", getPlanVersionByNumber);
 
 export default router;

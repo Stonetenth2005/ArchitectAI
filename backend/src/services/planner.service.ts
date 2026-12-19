@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool } from "../config/db.js";
+import { cacheGet, cacheSet } from "../config/redis.js";
 import {
   applyImprovementPatch,
   buildPlan,
@@ -17,7 +18,23 @@ import {
 } from "../engine/index.js";
 import type { ImprovePlanInput, PersistentConstraint } from "../schemas/improvement.schema.js";
 import { interpretImprovement, NoSpeechError, type InterpretImprovementInput } from "./gemini.service.js";
-import { findOwnedSession, inTransaction } from "./plan.service.js";
+import {
+  findOwnedSession,
+  inTransaction,
+  invalidatePlansList,
+  SessionNotFoundError,
+  type Cached,
+} from "./plan.service.js";
+
+const PLAN_VERSION_TTL_SECONDS = 86_400;
+
+const planVersionKey = (sessionId: string, versionNumber: number) => `plan:${sessionId}:v${versionNumber}`;
+
+/** A cached plan version, stored with its owner so a hit needs no database query to check access. */
+interface CachedPlanVersion {
+  clientId: string;
+  data: PlanVersionResult;
+}
 
 /** The session exists, but it is not in a state where the request makes sense. */
 export class PlanStateError extends Error {
@@ -123,6 +140,7 @@ export async function generatePlan(sessionId: string, clientId: string): Promise
   }
 
   const versionNumber = await inTransaction((client) => insertVersion(client, sessionId, clientId, null, built));
+  await invalidatePlansList(clientId);
 
   return {
     sessionId,
@@ -133,6 +151,50 @@ export async function generatePlan(sessionId: string, clientId: string): Promise
     constraints: built.state.constraints,
     validation: built.validation,
   };
+}
+
+/**
+ * One stored version of a session's plan. Versions are never changed once stored, so each is
+ * cached for a day and never invalidated.
+ */
+export async function getPlanVersion(
+  sessionId: string,
+  versionNumber: number,
+  clientId: string,
+): Promise<Cached<PlanVersionResult>> {
+  const key = planVersionKey(sessionId, versionNumber);
+  const cached = await cacheGet<CachedPlanVersion>(key);
+  if (cached) {
+    // Someone else's plan is reported exactly like one that does not exist.
+    if (cached.clientId !== clientId) throw new SessionNotFoundError(sessionId);
+    return { data: cached.data, cacheHit: true };
+  }
+
+  const session = await findOwnedSession(sessionId, clientId);
+  const found = await pool.query<VersionRow>(
+    `SELECT version_number, requirements_snapshot, constraints_snapshot, layout_json, validation_json
+     FROM plan_versions WHERE session_id = $1 AND version_number = $2`,
+    [session.id, versionNumber],
+  );
+  const version = found.rows[0];
+  if (!version) {
+    throw new PlanStateError(404, `This plan has no version ${versionNumber}.`);
+  }
+
+  const state: PlanState = { ...version.requirements_snapshot, constraints: version.constraints_snapshot };
+  const { plot, rooms } = version.layout_json;
+  const data: PlanVersionResult = {
+    sessionId: session.id,
+    versionNumber: version.version_number,
+    plot,
+    rooms,
+    // A version stored before doors existed gets them worked out now, from its own rooms.
+    doors: version.layout_json.doors ?? generateDoors(rooms, plot.width, plot.height, doorOptionsFor(state)),
+    constraints: state.constraints,
+    validation: version.validation_json,
+  };
+  await cacheSet(key, { clientId, data } satisfies CachedPlanVersion, PLAN_VERSION_TTL_SECONDS);
+  return { data, cacheHit: false };
 }
 
 /**
@@ -248,6 +310,7 @@ export async function improvePlan(input: ImprovePlanInput, clientId: string): Pr
     );
     return number;
   });
+  await invalidatePlansList(clientId);
 
   return {
     sessionId: session.id,
