@@ -1,13 +1,23 @@
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
-import type { ExtractedRequirements, ExtractFromAudioInput } from "../schemas/plan.schema.js";
+import type { AudioMimeType, ExtractedRequirements, ExtractFromAudioInput, Plot } from "../schemas/plan.schema.js";
 
 export const VOICE_QUEUE_NAME = "voice-extraction";
 
-/** What a voice-extraction job carries: the validated request body and the device that sent it. */
+/** The recording already uploaded to Storage: the job carries only where it is, not the audio. */
+export interface StoredAudioInput {
+  audioPath: string;
+  mimeType: AudioMimeType;
+  plot?: Plot;
+}
+
+/**
+ * What a voice-extraction job carries: the device that sent it, and the recording either inline
+ * (`audioBase64`) or as a Storage path (`audioPath`) for the worker to download.
+ */
 export interface VoiceJobData {
   clientId: string;
-  input: ExtractFromAudioInput;
+  input: ExtractFromAudioInput | StoredAudioInput;
 }
 
 /** What a finished job hands back: the same `sessionId` and `data` the synchronous route returns. */
@@ -15,6 +25,18 @@ export interface VoiceJobResult {
   sessionId: string;
   data: ExtractedRequirements;
 }
+
+export const VOICE_JOB_NAME = "extract";
+/** The daily sweep of recordings that were uploaded but never processed. Carries no data. */
+export const CLEANUP_JOB_NAME = "cleanup-orphaned-audio";
+
+export type CleanupJobData = Record<string, never>;
+export interface CleanupJobResult {
+  removed: number;
+}
+
+export type QueueJobData = VoiceJobData | CleanupJobData;
+export type QueueJobResult = VoiceJobResult | CleanupJobResult;
 
 const redisUrl = process.env.REDIS_URL?.trim();
 
@@ -54,8 +76,8 @@ export function createQueueConnection(label: string): Redis {
 const queueConnection = redisUrl ? createQueueConnection("voice queue") : null;
 
 /** Null when REDIS_URL is not set. */
-export const voiceQueue: Queue<VoiceJobData, VoiceJobResult> | null = queueConnection
-  ? new Queue<VoiceJobData, VoiceJobResult>(VOICE_QUEUE_NAME, {
+export const voiceQueue: Queue<QueueJobData, QueueJobResult> | null = queueConnection
+  ? new Queue<QueueJobData, QueueJobResult>(VOICE_QUEUE_NAME, {
       connection: queueConnection,
       defaultJobOptions: {
         attempts: 3,

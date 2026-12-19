@@ -3,6 +3,7 @@ import { z } from "zod";
 export const SUPPORTED_AUDIO_MIME_TYPES = [
   "audio/m4a",
   "audio/mp4",
+  "audio/aac",
   "audio/wav",
   "audio/mpeg",
   "audio/webm",
@@ -42,6 +43,38 @@ export const extractFromAudioSchema = z.object({
   // Optional so clients that don't know the plot yet still work; without it there are no plot-size checks.
   plot: plotSchema.optional(),
 });
+
+/** Request body for POST /api/plans/voice-upload-url. */
+export const voiceUploadUrlSchema = z.object({
+  mimeType: audioMimeTypeSchema,
+});
+
+/**
+ * `<client ID>/<uuid>.<ext>`: the only shape of path /voice-upload-url hands out, so the only one
+ * accepted back. Being this strict also rules out `..` and other path tricks.
+ */
+export const audioPathSchema = z
+  .string({ error: "audioPath must be a string" })
+  .regex(
+    /^[A-Za-z0-9_-]{8,128}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(m4a|mp4|aac|wav|mp3|webm)$/,
+    "audioPath must be the audioPath returned by /api/plans/voice-upload-url",
+  );
+
+/**
+ * Request body for POST /api/plans/extract-from-audio-async: the recording either inline
+ * (audioBase64) or already uploaded to Storage (audioPath), never both.
+ */
+export const extractFromAudioAsyncSchema = z
+  .object({
+    audioBase64: audioBase64Schema.optional(),
+    audioPath: audioPathSchema.optional(),
+    mimeType: audioMimeTypeSchema,
+    plot: plotSchema.optional(),
+  })
+  .refine((body) => (body.audioBase64 === undefined) !== (body.audioPath === undefined), {
+    message: "Send exactly one of audioBase64 or audioPath",
+    path: ["audioBase64"],
+  });
 
 export const extractedRoomSchema = z.object({
   type: z.string().trim().min(1),

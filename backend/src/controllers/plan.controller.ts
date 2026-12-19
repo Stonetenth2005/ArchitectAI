@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import type { ZodError } from "zod";
-import { voiceQueue } from "../config/queue.js";
+import { VOICE_JOB_NAME, voiceQueue, type VoiceJobData } from "../config/queue.js";
+import { AUDIO_EXTENSIONS, createSignedUploadUrl, supabaseAdmin } from "../config/storage.js";
 import { generatePlanSchema, improvePlanSchema } from "../schemas/improvement.schema.js";
 import {
   clarifyPlanSchema,
+  extractFromAudioAsyncSchema,
   extractFromAudioSchema,
   jobIdParamSchema,
   planVersionParamSchema,
   sessionIdParamSchema,
+  voiceUploadUrlSchema,
 } from "../schemas/plan.schema.js";
 import { GEMINI_ERROR_RESPONSES, GeminiExtractionError, NoSpeechError } from "../services/gemini.service.js";
 import {
@@ -106,6 +109,39 @@ function sendQueueUnavailable(res: Response): void {
   });
 }
 
+function sendStorageUnavailable(res: Response): void {
+  res.status(503).json({
+    success: false,
+    source: "app",
+    code: "STORAGE_UNAVAILABLE",
+    message: "Recording uploads are not available on this server right now. Please try again.",
+  });
+}
+
+/**
+ * Hands out a one-time URL for uploading a recording straight to Storage, inside the caller's own
+ * folder. The returned audioPath is then sent to /extract-from-audio-async instead of the audio.
+ */
+export async function voiceUploadUrl(req: Request, res: Response, _next: NextFunction): Promise<void> {
+  if (!supabaseAdmin) {
+    sendStorageUnavailable(res);
+    return;
+  }
+  const parsed = voiceUploadUrlSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    sendValidationError(res, parsed.error);
+    return;
+  }
+
+  try {
+    const upload = await createSignedUploadUrl(req.clientId, AUDIO_EXTENSIONS[parsed.data.mimeType]);
+    res.status(200).json({ success: true, message: "Upload URL created", ...upload });
+  } catch (err) {
+    console.error(err);
+    sendStorageUnavailable(res);
+  }
+}
+
 /** Same request as extractFromAudio, but answers at once with a job to poll instead of waiting for Gemini. */
 export async function extractFromAudioAsync(req: Request, res: Response, next: NextFunction): Promise<void> {
   // Checked first, so a client can tell this server has no queue without sending a valid recording.
@@ -113,16 +149,34 @@ export async function extractFromAudioAsync(req: Request, res: Response, next: N
     sendQueueUnavailable(res);
     return;
   }
-  const parsed = extractFromAudioSchema.safeParse(req.body ?? {});
+  const parsed = extractFromAudioAsyncSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
     sendValidationError(res, parsed.error);
     return;
   }
 
+  const { audioBase64, audioPath, mimeType, plot } = parsed.data;
+  let input: VoiceJobData["input"];
+  if (audioPath !== undefined) {
+    // Uploads live in a folder named after the client that asked for the URL; nobody else's may be used.
+    if (!audioPath.startsWith(`${req.clientId}/`)) {
+      res.status(403).json({ success: false, source: "request", message: "This recording belongs to another device." });
+      return;
+    }
+    if (!supabaseAdmin) {
+      sendStorageUnavailable(res);
+      return;
+    }
+    input = { audioPath, mimeType, plot };
+  } else {
+    // The schema guarantees exactly one of the two is present.
+    input = { audioBase64: audioBase64!, mimeType, plot };
+  }
+
   try {
     // A random ID rather than BullMQ's counter, so job IDs cannot be guessed.
     const jobId = randomUUID();
-    await withQueueTimeout(voiceQueue.add("extract", { clientId: req.clientId, input: parsed.data }, { jobId }));
+    await withQueueTimeout(voiceQueue.add(VOICE_JOB_NAME, { clientId: req.clientId, input }, { jobId }));
     res.status(202).json({ success: true, message: "Recording queued for processing", jobId, status: "queued" });
   } catch (err) {
     if (err instanceof QueueUnavailableError) {
@@ -149,7 +203,7 @@ export async function getJobById(req: Request, res: Response, next: NextFunction
     const { jobId } = parsed.data;
     const job = await withQueueTimeout(voiceQueue.getJob(jobId));
     // Another client's job is reported exactly like one that does not exist (or has expired).
-    if (!job || job.data.clientId !== req.clientId) {
+    if (!job || !("clientId" in job.data) || job.data.clientId !== req.clientId) {
       res.status(404).json({ success: false, source: "request", message: "This job could not be found. It may have expired." });
       return;
     }

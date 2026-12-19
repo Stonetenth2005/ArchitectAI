@@ -9,9 +9,21 @@ if (!connectionString) {
 // Hosted Postgres (Supabase, Neon, ...) requires TLS; a local server usually has it switched off.
 const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(connectionString);
 
+/**
+ * Connections this process may hold. Every API or worker instance has its own pool, so the total
+ * is this times the number of instances; keep it small. Through Supabase's Transaction Pooler
+ * (port 6543) a connection is only borrowed for the length of one transaction, which this code
+ * is compatible with: it uses no named prepared statements, LISTEN/NOTIFY, or session settings,
+ * and every multi-statement unit runs inside BEGIN ... COMMIT on a single client.
+ */
+const poolMax = Number(process.env.DB_POOL_MAX);
+
 export const pool = new pg.Pool({
   connectionString,
   ssl: isLocal ? undefined : { rejectUnauthorized: false },
+  max: Number.isInteger(poolMax) && poolMax > 0 ? poolMax : 10,
+  // Idle connections are handed back, so a quiet instance does not sit on pooler slots.
+  idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 10_000,
 });
 

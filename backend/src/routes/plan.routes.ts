@@ -9,9 +9,10 @@ import {
   getSessionById,
   improve,
   listPlans,
+  voiceUploadUrl,
 } from "../controllers/plan.controller.js";
 import { requireClientId } from "../middleware/clientId.middleware.js";
-import { aiRateLimit, clientAiRateLimit } from "../middleware/rateLimit.middleware.js";
+import { aiRateLimit, clientAiRateLimit, clientUploadRateLimit, uploadRateLimit } from "../middleware/rateLimit.middleware.js";
 
 const router = Router();
 
@@ -21,6 +22,8 @@ router.use(requireClientId);
 router.get("/", listPlans);
 // aiRateLimit counts per IP in memory; clientAiRateLimit counts per client ID in Redis.
 router.post("/extract-from-audio", aiRateLimit, clientAiRateLimit, extractFromAudio);
+// Counted separately from the AI routes, so asking for an upload slot does not use up a recording's allowance.
+router.post("/voice-upload-url", uploadRateLimit, clientUploadRateLimit, voiceUploadUrl);
 router.post("/extract-from-audio-async", aiRateLimit, clientAiRateLimit, extractFromAudioAsync);
 router.get("/jobs/:jobId", getJobById);
 router.post("/clarify", aiRateLimit, clientAiRateLimit, clarify);
