@@ -7,7 +7,8 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p evals",
-    "eval": "tsx evals/engine.eval.ts"
+    "eval": "tsx evals/engine.eval.ts",
+    "eval:infra": "tsx evals/infra.eval.ts"
   },
   "keywords": [],
   "author": "",

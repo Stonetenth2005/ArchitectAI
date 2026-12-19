@@ -4,7 +4,9 @@ export interface CaseResult {
   suite: string;
   name: string;
   passed: boolean;
-  /** Why it failed, or a short measurement worth showing when it passed. */
+  /** Not run, because what it needs (Redis, Storage...) is not configured. Counted apart from passes. */
+  skipped?: boolean;
+  /** Why it failed or was skipped, or a short measurement worth showing when it passed. */
   detail: string;
 }
 
@@ -28,18 +30,28 @@ export async function check(suite: string, name: string, work: () => string | vo
   }
 }
 
+/** Records a case that could not be run, with the reason. It neither passes nor fails. */
+export function skip(suite: string, name: string, reason: string): void {
+  results.push({ suite, name, passed: true, skipped: true, detail: reason });
+}
+
 /** Prints every case and a per-suite summary, then sets the exit code. */
 export function report(title: string): void {
   console.log(`\n${title}\n${"=".repeat(title.length)}`);
   const suites = [...new Set(results.map((r) => r.suite))];
   for (const suite of suites) {
     const cases = results.filter((r) => r.suite === suite);
-    console.log(`\n${suite}  (${cases.filter((c) => c.passed).length}/${cases.length})`);
+    const ran = cases.filter((c) => !c.skipped);
+    console.log(`\n${suite}  (${ran.filter((c) => c.passed).length}/${ran.length})`);
     for (const c of cases) {
-      console.log(`  ${c.passed ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  -- ${c.detail}` : ""}`);
+      console.log(`  ${c.skipped ? "SKIP" : c.passed ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  -- ${c.detail}` : ""}`);
     }
   }
-  const passed = results.filter((r) => r.passed).length;
-  console.log(`\nTOTAL ${passed}/${results.length} passed (${results.length ? Math.round((passed / results.length) * 1000) / 10 : 0}%)\n`);
-  process.exitCode = passed === results.length ? 0 : 1;
+  const ran = results.filter((r) => !r.skipped);
+  const passed = ran.filter((r) => r.passed).length;
+  const skipped = results.length - ran.length;
+  console.log(
+    `\nTOTAL ${passed}/${ran.length} passed (${ran.length ? Math.round((passed / ran.length) * 1000) / 10 : 0}%)${skipped ? `, ${skipped} skipped` : ""}\n`,
+  );
+  process.exitCode = passed === ran.length ? 0 : 1;
 }

@@ -201,6 +201,10 @@ export async function getJobById(req: Request, res: Response, next: NextFunction
 
   try {
     const { jobId } = parsed.data;
+    // The state is read before the job, never after: a job that finishes between the two reads is
+    // then reported as still running (and picked up by the next poll), instead of as finished
+    // with a result or failure reason that the copy read earlier does not have yet.
+    const state = await withQueueTimeout(voiceQueue.getJobState(jobId));
     const job = await withQueueTimeout(voiceQueue.getJob(jobId));
     // Another client's job is reported exactly like one that does not exist (or has expired).
     if (!job || !("clientId" in job.data) || job.data.clientId !== req.clientId) {
@@ -208,7 +212,6 @@ export async function getJobById(req: Request, res: Response, next: NextFunction
       return;
     }
 
-    const state = await withQueueTimeout(job.getState());
     if (state === "completed") {
       res.status(200).json({ success: true, jobId, status: "completed", result: job.returnvalue });
     } else if (state === "failed") {
