@@ -14,16 +14,18 @@ import { PlotSetupCard } from '@/components/plan/PlotSetupCard';
 import { SavedPlansSheet } from '@/components/plan/SavedPlansSheet';
 import { Busy, Message, PressableScale } from '@/components/plan/ui';
 import { BottomTabInset, MaxContentWidth } from '@/constants/theme';
-import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
+import { recordingToAudioInput, useVoiceRecorder, type Recording } from '@/hooks/useVoiceRecorder';
 import {
+  ApiError,
   clarifySession,
   describeError,
-  extractFromAudio,
+  extractPlanFromAudioAsync,
   generatePlan,
   getSession,
   improvePlan,
   type AudioInput,
   type ErrorDescription,
+  type ExtractionStatus,
   type ExtractedRequirements,
   type PlanVersion,
   type Plot,
@@ -59,6 +61,13 @@ function useKeyboardVisible(): boolean {
   return visible;
 }
 
+/** What the progress line says while the first recording is on its way to becoming requirements. */
+const EXTRACTION_LABELS: Record<ExtractionStatus, string> = {
+  uploading: 'Uploading audio…',
+  queued: 'Queued…',
+  processing: 'Analyzing floor plan brief…',
+};
+
 const START_OVER_TITLE = 'Start over?';
 const START_OVER_MESSAGE =
   'This will clear the current screen and start a new plot. Your previous plan stays in Saved Plans.';
@@ -90,6 +99,10 @@ export default function HomeScreen() {
   const [loading, setLoading] = useState(false);
   /** The request behind the loading screen is done and its result is on screen: fade it out. */
   const [loadingDone, setLoadingDone] = useState(false);
+  /** Lets the wait for the first recording's result be abandoned (leaving the screen, starting over). */
+  const extraction = useRef<AbortController | null>(null);
+
+  useEffect(() => () => extraction.current?.abort(), []);
 
   // Come back to the plan that was open when the app was last closed.
   useEffect(() => {
@@ -119,7 +132,8 @@ export default function HomeScreen() {
     try {
       await work();
     } catch (err) {
-      setError(describeError(err));
+      // Something the app itself abandoned is not a failure to report.
+      if (!(err instanceof ApiError && err.isCancelled)) setError(describeError(err));
     } finally {
       setBusy(null);
     }
@@ -152,18 +166,28 @@ export default function HomeScreen() {
       text: 'The app has lost track of this plan’s session, so it cannot continue. Tap Start Over and describe the home again.',
     });
 
-  /** Start recording for `target`, or stop and hand the audio to `onAudio`. */
-  const toggleMic = async (target: MicTarget, onAudio: (audio: AudioInput) => void) => {
+  /** Start recording for `target`, or stop and hand the recording to `onRecording`. */
+  const toggleMic = async (target: MicTarget, onRecording: (recording: Recording) => void) => {
     if (mic.isRecording) {
       if (micTarget !== target) return;
-      const audio = await mic.stopRecording();
+      const recording = await mic.stopRecording();
       setMicTarget(null);
-      if (audio) onAudio(audio);
+      if (recording) onRecording(recording);
       return;
     }
     setError(null);
     setNotice(null);
     if (await mic.startRecording()) setMicTarget(target);
+  };
+
+  /** For the routes that take the audio inline: reads the recording into memory, then hands it on. */
+  const withAudio = (onAudio: (audio: AudioInput) => void) => (recording: Recording) => {
+    recordingToAudioInput(recording).then(onAudio, (err: unknown) =>
+      setError({
+        title: 'Recording problem',
+        text: err instanceof Error && err.message ? err.message : 'Could not save the recording.',
+      })
+    );
   };
 
   const parsePlot = (): Plot | null => {
@@ -178,13 +202,26 @@ export default function HomeScreen() {
       setError({ text: 'Enter the plot width and depth first, as numbers greater than zero.' });
       return;
     }
-    void toggleMic('describe', (audio) =>
-      run('Understanding your requirements…', async () => {
-        const turn = await extractFromAudio({ ...audio, plot });
-        setSessionId(turn.sessionId);
-        setSessionPlot(plot);
-        setRequirements(turn.requirements);
-        setStage('review');
+    void toggleMic('describe', (recording) =>
+      run(EXTRACTION_LABELS.uploading, async () => {
+        const controller = new AbortController();
+        extraction.current = controller;
+        try {
+          const turn = await extractPlanFromAudioAsync(
+            recording.uri,
+            recording.mimeType,
+            plot,
+            // The progress line follows the recording: uploading, queued, being analysed.
+            (status) => setBusy(EXTRACTION_LABELS[status]),
+            controller.signal
+          );
+          setSessionId(turn.sessionId);
+          setSessionPlot(plot);
+          setRequirements(turn.requirements);
+          setStage('review');
+        } finally {
+          if (extraction.current === controller) extraction.current = null;
+        }
       })
     );
   };
@@ -246,6 +283,7 @@ export default function HomeScreen() {
    * session stays on the server and in Saved Plans.
    */
   const startNewPlan = () => {
+    extraction.current?.abort();
     void mic.cancelRecording();
     mic.clearError();
     void clearActivePlan();
@@ -414,7 +452,7 @@ export default function HomeScreen() {
                     </>
                   }
                   onSendReply={(answerText) => reply({ answerText })}
-                  onToggleVoiceReply={() => void toggleMic('reply', reply)}
+                  onToggleVoiceReply={() => void toggleMic('reply', withAudio(reply))}
                   onGenerate={generate}
                   onStartOver={confirmStartOver}
                 />
@@ -448,7 +486,7 @@ export default function HomeScreen() {
                 durationMillis={mic.durationMillis}
                 busy={isBusy}
                 onImproveText={(instructionText) => improve({ instructionText })}
-                onToggleVoiceImprove={() => void toggleMic('improve', improve)}
+                onToggleVoiceImprove={() => void toggleMic('improve', withAudio(improve))}
               />
             </Animated.View>
           )}

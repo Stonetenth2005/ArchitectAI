@@ -5,27 +5,26 @@ import {
   useAudioRecorder,
   useAudioRecorderState,
 } from 'expo-audio';
-import { File } from 'expo-file-system';
 import { useCallback, useState } from 'react';
 import { Platform } from 'react-native';
 
-import type { AudioInput } from '@/services/api';
+import type { AudioInput, AudioMimeType } from '@/services/api';
+import { readAudioAsBase64 } from '@/services/audioFile';
 
 // HIGH_QUALITY records AAC in an .m4a container on iOS/Android and WebM in browsers.
-const MIME_TYPE: AudioInput['mimeType'] = Platform.OS === 'web' ? 'audio/webm' : 'audio/m4a';
+const MIME_TYPE: AudioMimeType = Platform.OS === 'web' ? 'audio/webm' : 'audio/m4a';
 
-async function readAsBase64(uri: string): Promise<string> {
-  if (Platform.OS !== 'web') {
-    return new File(uri).base64();
-  }
-  // On web the recording is a blob: URL, which expo-file-system cannot open.
-  const blob = await (await fetch(uri)).blob();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onloadend = () => resolve(String(reader.result).split(',')[1] ?? '');
-    reader.readAsDataURL(blob);
-  });
+/** A finished recording, still on disk (a file: URI on a phone, a blob: URL in a browser). */
+export type Recording = {
+  uri: string;
+  mimeType: AudioMimeType;
+};
+
+/** Reads a recording into memory, for the endpoints that take the audio inline. */
+export async function recordingToAudioInput(recording: Recording): Promise<AudioInput> {
+  const audioBase64 = await readAudioAsBase64(recording.uri);
+  if (!audioBase64) throw new Error('The recording was empty.');
+  return { audioBase64, mimeType: recording.mimeType };
 }
 
 const messageOf = (err: unknown, fallback: string) =>
@@ -63,18 +62,15 @@ export function useVoiceRecorder() {
     }
   }, [recorder]);
 
-  /** Stops recording and returns the audio as Base64, or null (with `error` set) on failure. */
-  const stopRecording = useCallback(async (): Promise<AudioInput | null> => {
+  /** Stops recording and returns where the audio is, or null (with `error` set) on failure. */
+  const stopRecording = useCallback(async (): Promise<Recording | null> => {
     setError(null);
     try {
       await recorder.stop();
       const uri = recorder.uri;
       if (!uri) throw new Error('No recording was captured.');
 
-      const audioBase64 = await readAsBase64(uri);
-      if (!audioBase64) throw new Error('The recording was empty.');
-
-      return { audioBase64, mimeType: MIME_TYPE };
+      return { uri, mimeType: MIME_TYPE };
     } catch (err) {
       setError(messageOf(err, 'Could not save the recording.'));
       return null;

@@ -1,4 +1,5 @@
 import { API_BASE_URL } from '@/config/api';
+import { readAudioAsBase64, uploadAudioFile } from '@/services/audioFile';
 import { getOrCreateClientId } from '@/services/client';
 
 // ---- Types mirroring the backend (backend/src/schemas and backend/src/engine/types.ts) ----
@@ -11,7 +12,7 @@ export type Plot = {
   unit: PlotUnit;
 };
 
-export type AudioMimeType = 'audio/m4a' | 'audio/mp4' | 'audio/wav' | 'audio/mpeg' | 'audio/webm';
+export type AudioMimeType = 'audio/m4a' | 'audio/mp4' | 'audio/aac' | 'audio/wav' | 'audio/mpeg' | 'audio/webm';
 
 export type AudioInput = {
   audioBase64: string;
@@ -197,6 +198,11 @@ export class ApiError extends Error {
   get isNoSpeech(): boolean {
     return this.code === 'NO_SPEECH';
   }
+
+  /** The app itself gave up on the request (the user left the screen or started over): nothing to show. */
+  get isCancelled(): boolean {
+    return this.code === 'CANCELLED';
+  }
 }
 
 /** An error ready to show: a heading saying whose problem it is (if worth saying), then what happened. */
@@ -243,10 +249,24 @@ export function describeError(err: unknown): ErrorDescription {
 
 const REQUEST_TIMEOUT_MS = 60_000;
 
-async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Envelope<T> & { data: T }> {
+const cancelledError = () => new ApiError('Cancelled.', 0, 'network', 'CANCELLED');
+
+/**
+ * One call to the server. Resolves to the response body once the server has reported success;
+ * every other outcome is thrown as an ApiError. `signal` lets the caller abandon the call.
+ */
+async function send<T extends object>(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal
+): Promise<Envelope<unknown> & T> {
+  if (signal?.aborted) throw cancelledError();
   const clientId = await getOrCreateClientId();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel);
 
   let response: Response;
   try {
@@ -257,6 +277,7 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
       signal: controller.signal,
     });
   } catch {
+    if (signal?.aborted) throw cancelledError();
     throw new ApiError(
       controller.signal.aborted
         ? 'The ArchitectAI server did not answer within a minute. It may be busy or stuck; please try again.'
@@ -266,16 +287,17 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
     );
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', cancel);
   }
 
-  let envelope: Envelope<T> | null = null;
+  let envelope: (Envelope<unknown> & T) | null = null;
   try {
-    envelope = (await response.json()) as Envelope<T>;
+    envelope = (await response.json()) as Envelope<unknown> & T;
   } catch {
     // Non-JSON response; reported below.
   }
 
-  if (!response.ok || !envelope?.success || envelope.data === undefined) {
+  if (!response.ok || !envelope?.success) {
     const fieldErrors = envelope?.errors?.map((e) => e.message).join(' ');
     // The server answered, but with nothing readable: say so, and whether it failed or just misbehaved.
     const unreadable =
@@ -291,6 +313,15 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
     );
   }
 
+  return envelope;
+}
+
+/** A call whose answer arrives in the envelope's `data` field, as most of them do. */
+async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Envelope<T> & { data: T }> {
+  const envelope = await send<{ data?: T }>(method, path, body);
+  if (envelope.data === undefined) {
+    throw new ApiError('The ArchitectAI server sent an answer the app could not read (HTTP 200). Please try again.', 200, 'app');
+  }
   return envelope as Envelope<T> & { data: T };
 }
 
@@ -309,6 +340,155 @@ export async function extractFromAudio(input: AudioInput & { plot: Plot }): Prom
     );
   }
   return { sessionId: res.sessionId, requirements: res.data };
+}
+
+/** Where a recording has got to on its way to becoming requirements. */
+export type ExtractionStatus = 'uploading' | 'queued' | 'processing';
+
+type JobStatus = {
+  jobId: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  result?: { sessionId: string; data: ExtractedRequirements };
+  error?: { source?: 'gemini' | 'app' | 'request'; code?: string; message?: string };
+};
+
+const POLL_INTERVAL_MS = 1500;
+const JOB_TIMEOUT_MS = 90_000;
+/** A poll that cannot reach the server is tried again this many times in a row before giving up. */
+const MAX_POLL_FAILURES = 3;
+
+/** The server has no upload storage or no job queue right now: the one case for the older, direct route. */
+const isUnavailable = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  ((err.status === 503 && (err.code === 'STORAGE_UNAVAILABLE' || err.code === 'QUEUE_UNAVAILABLE')) ||
+    // A server from before these routes existed answers 404 for them.
+    (err.status === 404 && err.message === 'Route not found'));
+
+/** Waits, or rejects as soon as `signal` aborts. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(cancelledError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(cancelledError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort);
+  });
+}
+
+/** Asks about the job until it is over. Resolves to its result; throws what the job failed with. */
+async function waitForJob(
+  jobId: string,
+  onStatusChange?: (status: ExtractionStatus) => void,
+  signal?: AbortSignal
+): Promise<RequirementsTurn> {
+  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  let failures = 0;
+
+  while (Date.now() < deadline) {
+    await pause(POLL_INTERVAL_MS, signal);
+
+    let job: JobStatus;
+    try {
+      job = await send<JobStatus>('GET', `/jobs/${encodeURIComponent(jobId)}`, undefined, signal);
+      failures = 0;
+    } catch (err) {
+      // A dropped connection between polls loses nothing: the job carries on, so ask again.
+      const lostConnection = err instanceof ApiError && err.status === 0 && !err.isCancelled;
+      if (!lostConnection || ++failures >= MAX_POLL_FAILURES) throw err;
+      continue;
+    }
+
+    if (job.status === 'completed' && job.result) {
+      return { sessionId: job.result.sessionId, requirements: job.result.data };
+    }
+    if (job.status === 'failed') {
+      const source = job.error?.source ?? 'app';
+      throw new ApiError(
+        job.error?.message || 'The ArchitectAI server could not process the recording. Please try again.',
+        source === 'request' ? 400 : 502,
+        source,
+        job.error?.code
+      );
+    }
+    onStatusChange?.(job.status === 'processing' ? 'processing' : 'queued');
+  }
+
+  throw new ApiError(
+    'The ArchitectAI server is taking too long to process the recording. Please try again.',
+    0,
+    'network',
+    'JOB_TIMEOUT'
+  );
+}
+
+/**
+ * First turn, for a recording still on disk: uploads the file straight to storage, queues it for
+ * processing, and waits for the result. Starts a session, exactly as extractFromAudio does.
+ *
+ * If the server has no storage or no queue available, the recording is sent the older way instead
+ * (inline, to extractFromAudio). Any other failure — a refused request, a rate limit, a recording
+ * with no speech in it — is thrown as it is.
+ *
+ * Aborting `signal` abandons the wait; the promise then rejects with an ApiError whose
+ * `isCancelled` is true.
+ */
+export async function extractPlanFromAudioAsync(
+  audioUri: string,
+  mimeType: AudioMimeType,
+  plot: Plot,
+  onStatusChange?: (status: ExtractionStatus) => void,
+  signal?: AbortSignal
+): Promise<RequirementsTurn> {
+  const sendInline = async (): Promise<RequirementsTurn> => {
+    onStatusChange?.('processing');
+    const audioBase64 = await readAudioAsBase64(audioUri);
+    if (signal?.aborted) throw cancelledError();
+    return extractFromAudio({ audioBase64, mimeType, plot });
+  };
+
+  onStatusChange?.('uploading');
+
+  let upload: { uploadUrl: string; audioPath: string };
+  try {
+    upload = await send<{ uploadUrl: string; audioPath: string }>('POST', '/voice-upload-url', { mimeType }, signal);
+  } catch (err) {
+    if (isUnavailable(err)) return sendInline();
+    throw err;
+  }
+
+  let uploadStatus: number;
+  try {
+    uploadStatus = await uploadAudioFile(audioUri, upload.uploadUrl, mimeType, signal);
+  } catch {
+    if (signal?.aborted) throw cancelledError();
+    throw new ApiError('Could not upload the recording. Check your internet connection and try again.', 0, 'network');
+  }
+  // Storage itself turned the file away (too large for it, say): the server may still take it inline.
+  if (uploadStatus < 200 || uploadStatus >= 300) return sendInline();
+
+  let jobId: string;
+  try {
+    ({ jobId } = await send<{ jobId: string }>(
+      'POST',
+      '/extract-from-audio-async',
+      { audioPath: upload.audioPath, mimeType, plot },
+      signal
+    ));
+  } catch (err) {
+    if (isUnavailable(err)) return sendInline();
+    throw err;
+  }
+
+  onStatusChange?.('queued');
+  return waitForJob(jobId, onStatusChange, signal);
 }
 
 /** Answers the open questions, by text and/or voice. */
